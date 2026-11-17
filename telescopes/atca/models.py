@@ -100,7 +100,7 @@ class ATCA(AbstractTelescope):
             "authToken": self.authentication_token,
             "requestType": "request_observations",
             "test": istest,
-            "validTo": (Time.now() + datetime.timedelta(self.maximum_lag)).mjd,
+            "validTo": (Time.now() + datetime.timedelta(minutes=self.maximum_lag)).mjd,
             "targetList": [
                 {
                     "name": name,

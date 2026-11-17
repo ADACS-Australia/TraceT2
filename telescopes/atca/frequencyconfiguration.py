@@ -20,7 +20,7 @@ class FrequencyConfiguration:
             )
 
     def __str__(self):
-        return f"{self.freq: .0f} MHz with offsets ({', '.join(str(x) for x in self.offsets)})"
+        return f"{self.freq:.0f} MHz with offsets ({', '.join(str(x) for x in self.offsets)})"
 
     def serialize(self):
         return ",".join(str(x) for x in (self.freq, *self.offsets))
@@ -32,7 +32,7 @@ class FrequencyConfiguration:
             return cls(float(freq), tuple(int(o) for o in offsets))
         except (ValueError, TypeError) as exc:
             raise ValidationError(
-                f"Enter a comma-sepatated list of: frequency [MHz], followed by {N_OFFSETS} integer offsets.",
+                f"Enter a comma-separated list of: frequency [MHz], followed by {N_OFFSETS} integer offsets.",
                 code="invalid",
             ) from exc
 
@@ -55,7 +55,7 @@ class FrequencyConfigurationWidget(forms.MultiWidget):
                         "title": f"Channel {i} offset",
                     }
                 )
-                for i in range(1, 4 + 1)
+                for i in range(1, N_OFFSETS + 1)
             ],
         ]
         super().__init__(widgets, attrs)
