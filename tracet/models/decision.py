@@ -27,7 +27,9 @@ class Decision(models.Model):
     each Notice chronologically, producing one Factor per condition.
     Condition inheritance is implemented via the (non-commutative) addition of
     factors, which either inherits the last vote or takes the new vote if non-null.
-    If the final conclusion is PASS, the Trigger's telescope fires an Observation.
+    Dispatching to the telescope is NOT part of save(); the pipeline explicitly
+    calls Decision.process() so an incidental save can never re-fire an
+    observation.
 
     SIMULATED decisions are created lazily when viewing a Trigger, so the
     UI can show what _would_ have happened without actually observing.
@@ -62,11 +64,15 @@ class Decision(models.Model):
 
             # Attach all factors
             notices = list(
-                self.event.notices.filter(received__lte=self.created).order_by("received")
+                self.event.notices.filter(received__lte=self.created).order_by(
+                    "received"
+                )
             )
 
             if len(notices) == 0:
-                factors = [Factor(condition="Event contains no notices", vote=Vote.FAIL)]
+                factors = [
+                    Factor(condition="Event contains no notices", vote=Vote.FAIL)
+                ]
             else:
                 conditions = self.event.trigger.get_conditions()
 
@@ -83,15 +89,6 @@ class Decision(models.Model):
                         factors[i] += c.vote(notice, self)
 
             self.factors.add(*factors, bulk=False)
-
-        # If this is a real decision and it's a PASS, trigger observations
-        # Manually triggered observations will run if only a MAYBE
-        if (
-            self.isreal()
-            and self.conclusion == Vote.PASS
-            and (telescope := self.event.trigger.get_telescope())
-        ):
-            telescope.create_observation(self)
 
         return res
 
@@ -114,6 +111,24 @@ class Decision(models.Model):
             return Vote.PASS
         else:
             return Vote(conclusion)
+
+    def process(self):
+        """
+        Explicitly dispatch a decision to its trigger's telescope.
+
+        A real (non-SIMULATED) decision concluding PASS — MANUAL decisions promote
+        MAYBE to PASS — makes the trigger's telescope, if one is configured, create
+        an Observation. This is called explicitly by the pipeline (the Notice-save
+        signal in tracet/signals.py and the retrigger view) rather than from
+        save(), so saving a Decision can never implicitly (re-)fire a telescope.
+        """
+
+        if (
+            self.isreal()
+            and self.conclusion == Vote.PASS
+            and (telescope := self.event.trigger.get_telescope())
+        ):
+            telescope.create_observation(self)
 
     @classmethod
     def get_interesting_decisions(self):

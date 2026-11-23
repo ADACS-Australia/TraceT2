@@ -4,6 +4,7 @@ from pathlib import Path
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase
+from django.urls import reverse
 from django.utils import timezone
 
 from tracet import models
@@ -641,3 +642,99 @@ class FactorInheritanceTest(BaseTestCase):
 
         self.assertFalse(decision1.factors.last().inherited)
         self.assertTrue(decision2.factors.last().inherited)
+
+
+class ManualDispatchTest(BaseTestCase):
+    """Dispatch is explicit (telescope-plan.md Phase 1): Decision.save() no
+    longer fires a telescope — only an explicit Decision.process() call does."""
+
+    def test_decision_save_alone_does_not_fire_telescope(self):
+        # Baseline: the notice path creates one event/decision/observation
+        models.Notice.objects.create(
+            topic=self.trigger_json.topics.first(),
+            offset=1,
+            payload=self.get_json(event_id="evt-manual"),
+        )
+        self.assertEqual(models.Observation.objects.count(), 1)
+
+        event = models.Event.objects.get(eventid="evt-manual")
+
+        # A would-be-PASS (MANUAL) decision created directly must NOT fire:
+        models.Decision.objects.create(
+            event=event, source=models.Decision.Source.MANUAL
+        )
+        self.assertEqual(models.Observation.objects.count(), 1)
+
+        # Re-saving an existing (PASSing) decision must NOT fire either —
+        # including a partial save — no matter how often it is saved.
+        existing = models.Decision.objects.filter(event=event).first()
+        existing.save()
+        existing.save(update_fields=["created"])
+        self.assertEqual(models.Observation.objects.count(), 1)
+
+    def test_decision_process_dispatches_telescope(self):
+        models.Notice.objects.create(
+            topic=self.trigger_json.topics.first(),
+            offset=1,
+            payload=self.get_json(event_id="evt-manual"),
+        )
+        event = models.Event.objects.get(eventid="evt-manual")
+        decision = models.Decision.objects.create(
+            event=event, source=models.Decision.Source.MANUAL
+        )
+
+        # Creating the decision alone must not have fired anything: the count
+        # is still just the notice-path observation. This is what pins that
+        # Decision.process() — not Decision.save() — is the dispatch path.
+        self.assertEqual(models.Observation.objects.count(), 1)
+
+        decision.process()
+
+        self.assertEqual(models.Observation.objects.count(), 2)
+        obs = models.Observation.objects.order_by("-created").first()
+        self.assertEqual(obs.decision, decision)
+        self.assertEqual(obs.decision.source, models.Decision.Source.MANUAL)
+        # Equal priority against the live observation → CLASH
+        self.assertEqual(obs.status, models.Observation.Status.CLASH)
+
+    def test_retrigger_view_post_creates_observation(self):
+        models.Notice.objects.create(
+            topic=self.trigger_json.topics.first(),
+            offset=1,
+            payload=self.get_json(event_id="evt-manual"),
+        )
+        event = models.Event.objects.get(eventid="evt-manual")
+
+        # Only the notice-path observation exists until the POST dispatches.
+        self.assertEqual(models.Observation.objects.count(), 1)
+
+        self.client.force_login(self.user)
+        response = self.client.post(
+            reverse("triggerview", args=[self.trigger_json.id]),
+            {"eventid": event.id},
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(models.Observation.objects.count(), 2)
+        obs = models.Observation.objects.order_by("-created").first()
+        self.assertEqual(obs.decision.source, models.Decision.Source.MANUAL)
+        self.assertEqual(obs.status, models.Observation.Status.CLASH)
+
+    def test_simulated_decision_never_dispatches(self):
+        """TriggerView's simulated Decision.get_or_create never fires a telescope."""
+        models.Notice.objects.create(
+            topic=self.trigger_json.topics.first(),
+            offset=1,
+            payload=self.get_json(event_id="evt-sim"),
+        )
+        count = models.Observation.objects.count()
+        event = models.Event.objects.get(eventid="evt-sim")
+
+        decision, _ = models.Decision.objects.get_or_create(
+            event=event,
+            created=timezone.now(),
+            source=models.Decision.Source.SIMULATED,
+        )
+        decision.process()
+
+        self.assertEqual(models.Observation.objects.count(), count)

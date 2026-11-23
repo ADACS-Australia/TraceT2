@@ -85,9 +85,10 @@ def on_notice_save(sender, instance, created, **kwargs):
                 decision: models.Decision = models.Decision.objects.create(
                     event=event, source=models.Decision.Source.NOTICE
                 )
+                decision.process()
             except Exception as e:
                 logger.error(
-                    f"Trigger {trigger.name} (id={trigger.id}) threw an exception when trying to form decision in response to notice (id={notice.id})",
+                    f"Trigger {trigger.name} (id={trigger.id}) threw an exception when trying to form or dispatch decision in response to notice (id={notice.id})",
                     exc_info=e,
                 )
                 continue

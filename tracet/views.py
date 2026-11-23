@@ -415,9 +415,10 @@ class TriggerView(View):
 
         if form.is_valid():
             event = trigger.events.get(id=form.cleaned_data["eventid"])
-            models.Decision.objects.create(
+            decision = models.Decision.objects.create(
                 event=event, source=models.Decision.Source.MANUAL
             )
+            decision.process()
 
             return HttpResponseRedirect(event.get_absolute_url())
         else:
