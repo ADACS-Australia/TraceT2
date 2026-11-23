@@ -42,9 +42,9 @@ class Home(View):
             .order_by("last_polled")
             .first()
         ):
-            kafkaok = datetime.datetime.now(
-                datetime.UTC
-            ) - laggy_stream.last_polled < datetime.timedelta(seconds=15)
+            kafkaok = timezone.now() - laggy_stream.last_polled < datetime.timedelta(
+                seconds=15
+            )
         else:
             # There are no enabled streams
             kafkaok = False

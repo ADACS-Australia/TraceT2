@@ -9,6 +9,7 @@ import datetime
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand
+from django.utils import timezone
 
 from tracet.models import Notice, Stream, Topic
 from tracet.utils import ThreadsafeBool
@@ -74,7 +75,7 @@ class Command(BaseCommand):
                 # To avoid overriding any changes that have been made to stream in the interim,
                 # we make a call to update() rather than the objects save() method.
                 Stream.objects.filter(id=stream.id).update(
-                    last_polled=datetime.datetime.now(datetime.UTC)
+                    last_polled=timezone.now()
                 )
 
             # Process messages
@@ -123,7 +124,7 @@ class Command(BaseCommand):
                         consumer.commit(message)
 
                         # Update status to reflect successful receipt
-                        ok_status = f"OK (Last message received: {datetime.datetime.now(datetime.UTC)})"
+                        ok_status = f"OK (Last message received: {timezone.now()})"
                         if topic.status != ok_status:
                             topic.status = ok_status
                             topic.save(update_fields=["status"])

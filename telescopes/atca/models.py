@@ -10,6 +10,7 @@ import requests
 from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator
 from django.db import models
+from django.utils import timezone
 from django.utils.safestring import mark_safe
 
 from tracet.fields import EncryptedTextField, JXPathField
@@ -100,7 +101,9 @@ class ATCA(AbstractTelescope):
             "authToken": self.authentication_token,
             "requestType": "request_observations",
             "test": istest,
-            "validTo": (Time.now() + datetime.timedelta(minutes=self.maximum_lag)).mjd,
+            "validTo": (
+                Time(timezone.now()) + datetime.timedelta(minutes=self.maximum_lag)
+            ).mjd,
             "targetList": [
                 {
                     "name": name,

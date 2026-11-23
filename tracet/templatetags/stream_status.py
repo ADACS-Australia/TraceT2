@@ -1,6 +1,7 @@
 import datetime
 
 from django import template
+from django.utils import timezone
 from django.utils.safestring import mark_safe
 
 from tracet.models import Stream
@@ -20,7 +21,7 @@ def stream_status(**kwargs):
         )
 
     # Case 2: Remaining cases to calculate lag
-    lag = datetime.datetime.now(datetime.UTC) - oldest_stream.last_polled
+    lag = timezone.now() - oldest_stream.last_polled
 
     if lag < datetime.timedelta(seconds=5):
         return mark_safe(

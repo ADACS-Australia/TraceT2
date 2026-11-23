@@ -1,4 +1,3 @@
-import datetime
 import logging
 import traceback
 
@@ -55,7 +54,7 @@ class AbstractTelescope(models.Model):
         return super().__init__(*args, **kwargs)
 
     def log(self, title: str, message: str | BaseException | None = None):
-        timestamp = datetime.datetime.now(datetime.UTC).isoformat()
+        timestamp = timezone.now().isoformat()
         self._logs.append("\n" + timestamp + ": " + title + "\n")
 
         if issubclass(type(message), BaseException):

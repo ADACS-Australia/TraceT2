@@ -18,6 +18,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator
 from django.db import models
+from django.utils import timezone
 from django.utils.safestring import mark_safe
 
 from tracet.fields import EncryptedTextField, JXPathField
@@ -163,9 +164,7 @@ class MWACorrelator(MWABase):
             raise AbstractTelescope.RequestException()
 
         if isinstance(response_data, dict) and response_data.get("success", False):
-            observation.finish = datetime.datetime.now(
-                datetime.UTC
-            ) + datetime.timedelta(
+            observation.finish = timezone.now() + datetime.timedelta(
                 seconds=self.nobs * len(self.frequency.split()) * self.exposure
                 + 120  # 120 is the default calibration time
             )
@@ -232,9 +231,7 @@ class MWAVCS(MWABase):
             raise AbstractTelescope.RequestException()
 
         if isinstance(response_data, dict) and response_data.get("success", False):
-            observation.finish = datetime.datetime.now(
-                datetime.UTC
-            ) + datetime.timedelta(
+            observation.finish = timezone.now() + datetime.timedelta(
                 seconds=self.nobs * len(self.frequency.split()) * self.exposure
                 + 120  # 120 is the default calibration time
             )
@@ -343,7 +340,7 @@ class MWAGW(MWABase):
 
             # Then: iterate through this list and add a new sweetspot pointing so long as it
             # is separated from any existing pointings by at least (minsep). Stop when we have 4.
-            sweetspots = self.SweetSpots(astropy.time.Time.now())
+            sweetspots = self.SweetSpots(astropy.time.Time(timezone.now()))
             pointings: list[AltAz] = []
             for coord in coords:
                 sweetspot = sweetspots.get_nearest(coord)
@@ -452,9 +449,7 @@ class MWAGW(MWABase):
             raise AbstractTelescope.RequestException()
 
         if isinstance(response_data, dict) and response_data.get("success", False):
-            observation.finish = datetime.datetime.now(
-                datetime.UTC
-            ) + datetime.timedelta(
+            observation.finish = timezone.now() + datetime.timedelta(
                 seconds=self.nobs * len(self.frequency.split()) * self.exposure
                 + 120  # 120 is the default calibration time
             )
