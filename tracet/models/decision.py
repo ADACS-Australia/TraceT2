@@ -1,5 +1,7 @@
 from django.db import models, transaction
 from django.utils import timezone
+
+from tracet.models.observation import Observation
 from django.utils.html import escape
 from django.utils.safestring import SafeText, mark_safe
 
@@ -112,15 +114,22 @@ class Decision(models.Model):
         else:
             return Vote(conclusion)
 
+    @property
+    def observation(self) -> Observation | None:
+        """The observation this decision caused, via its most recent log row."""
+        log = self.observationlogs.order_by("-created", "-id").first()
+        return log.observation if log is not None else None
+
     def process(self):
         """
         Explicitly dispatch a decision to its trigger's telescope.
 
         A real (non-SIMULATED) decision concluding PASS — MANUAL decisions promote
-        MAYBE to PASS — makes the trigger's telescope, if one is configured, create
-        an Observation. This is called explicitly by the pipeline (the Notice-save
-        signal in tracet/signals.py and the retrigger view) rather than from
-        save(), so saving a Decision can never implicitly (re-)fire a telescope.
+        MAYBE to PASS — makes the trigger's telescope, if one is configured, handle
+        the decision (file/refuse per the telescope's routing). This is called
+        explicitly by the pipeline (the Notice-save signal in tracet/signals.py and
+        the retrigger view) rather than from save(), so saving a Decision can never
+        implicitly (re-)fire a telescope.
         """
 
         if (
@@ -128,7 +137,7 @@ class Decision(models.Model):
             and self.conclusion == Vote.PASS
             and (telescope := self.event.trigger.get_telescope())
         ):
-            telescope.create_observation(self)
+            telescope.handle_decision(self)
 
     @classmethod
     def get_interesting_decisions(self):
@@ -136,8 +145,8 @@ class Decision(models.Model):
         This union of queries is getting the most recent *interesting* decisions.
 
         For each event, the most interesting decision, in order of precendence, is:
-          1. Decision with an associated successful observation
-          2. Decision with an associated unsucessful observation
+          1. Decision that triggered a successful observation.
+          2. Decision that triggered a failed observation.
           3. Decision with no associated observation (i.e. due to Vote.FAIL)
 
         The complexity of this comes from the fact that we want only one representative
@@ -150,35 +159,35 @@ class Decision(models.Model):
              * First: get most recent decision per event that triggered a successful observation.
              */
             SELECT tracet_decision.* FROM tracet_decision
-            LEFT JOIN tracet_observation ON tracet_decision.id = tracet_observation.decision_id
-            LEFT JOIN tracet_event ON tracet_decision.event_id = tracet_event.id
+            INNER JOIN tracet_observationlog ON tracet_decision.id = tracet_observationlog.decision_id
+            INNER JOIN tracet_event ON tracet_decision.event_id = tracet_event.id
             WHERE
                 tracet_decision.source <> "simulated" AND
-                tracet_observation.status = "api_ok" AND
+                tracet_observationlog.status IN ("submit_ok", "update_ok", "update_skipped", "update_failed", "complete") AND
                 NOT tracet_event.disabled
             GROUP BY tracet_decision.event_id
-            HAVING MAX(tracet_observation.created)
+            HAVING MAX(tracet_observationlog.created)
 
             UNION
 
             /*
              * Next: get most recent decision per event that triggered _any_ observation,
-             * but excluding events from the fist query.
+             * but excluding events from the first query.
              */
             SELECT tracet_decision.* FROM tracet_decision
-            LEFT JOIN tracet_observation ON tracet_decision.id = tracet_observation.decision_id
-            LEFT JOIN tracet_event ON tracet_decision.event_id = tracet_event.id
+            INNER JOIN tracet_observationlog ON tracet_decision.id = tracet_observationlog.decision_id
+            INNER JOIN tracet_event ON tracet_decision.event_id = tracet_event.id
             WHERE
                 tracet_decision.source <> "simulated" AND
                 NOT tracet_event.disabled AND
                 tracet_decision.event_id NOT IN (
-                    SELECT event_id FROM tracet_decision
-                    LEFT JOIN tracet_observation ON tracet_decision.id = tracet_observation.decision_id
-                    WHERE tracet_observation.status = "api_ok"
+                    SELECT tracet_decision.event_id FROM tracet_decision
+                    INNER JOIN tracet_observationlog ON tracet_decision.id = tracet_observationlog.decision_id
+                    WHERE tracet_observationlog.status IN ("submit_ok", "update_ok", "update_skipped", "update_failed", "complete")
                     GROUP BY tracet_decision.event_id
                 )
             GROUP BY tracet_decision.event_id
-            HAVING MAX(tracet_observation.created)
+            HAVING MAX(tracet_observationlog.created)
 
             UNION
 
@@ -187,14 +196,13 @@ class Decision(models.Model):
              * two queries. In practice, this means those decisions with no associated observation.
              */
             SELECT tracet_decision.* FROM tracet_decision
-            LEFT JOIN tracet_observation ON tracet_decision.id = tracet_observation.decision_id
             LEFT JOIN tracet_event ON tracet_decision.event_id = tracet_event.id
             WHERE
                 tracet_decision.source <> "simulated" AND
                 NOT tracet_event.disabled AND
                 tracet_decision.event_id NOT IN (
                     SELECT tracet_decision.event_id FROM tracet_decision
-                    INNER JOIN tracet_observation ON tracet_decision.id = tracet_observation.decision_id  /* INNER JOIN requires an observation to exist */
+                    INNER JOIN tracet_observationlog ON tracet_decision.id = tracet_observationlog.decision_id  /* INNER JOIN requires a log (i.e. observation) to exist */
                     GROUP BY tracet_decision.event_id
                 )
             GROUP BY tracet_decision.event_id

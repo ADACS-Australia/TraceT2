@@ -4,6 +4,7 @@ import hashlib
 from io import BytesIO
 import json
 import logging
+import traceback
 
 from astropy.coordinates import AltAz, Angle, EarthLocation, ICRS, SkyCoord
 from astropy.io import fits
@@ -43,6 +44,8 @@ class MWABase(AbstractTelescope):
     OBSERVATORY = "MWA"
     SUMMARY_TEMPLATE = "mwa/mwabase-summary.html"
 
+    TRIGGER_URL = ""  # set by concrete configs
+
     projectid = models.CharField(max_length=500)
     secure_key = EncryptedTextField(null=True)
     repointing_threshold = models.FloatField(
@@ -79,34 +82,159 @@ class MWABase(AbstractTelescope):
         help_text="The total number of observations. The total time will equal: (nobs) * (number of frequency ranges) * (exposure time)",
     )
 
-    def check_override(self, current_observation, proposed_observation):
-        # MWA has special case for equal priority overrides
-        if current_observation.priority == proposed_observation.priority:
-            maxsep = max(
-                min(c0.separation(c1) for c1 in current_observation.pointings).deg
-                for c0 in proposed_observation.pointings
+    def secrets(self) -> tuple:
+        return (self.secure_key,)
+
+    def build_params(self, observation, coords) -> dict:
+        return dict(
+            project_id=self.projectid,
+            secure_key=self.secure_key,
+            calibrator=True,  # Hard-coded to always make a calibrator observation.
+            ra=coords[0].ra.deg,
+            dec=coords[0].dec.deg,
+            avoidsun=True,  # Hard-coded to always place sun in null.
+            freqspecs=json.dumps(self.frequency.split()),
+            tileset=self.tileset,
+            pretend=observation.istest,
+        )
+
+    def _request(self, url, params) -> object:
+        response = None
+        try:
+            response = requests.get(url, params=params, timeout=10)
+            response.raise_for_status()
+            return json.loads(response.text)
+        except requests.RequestException as e:
+            status_code = (
+                e.response.status_code if e.response is not None else "unknown"
+            )
+            raise self.RequestException(
+                f"An error occurred making the HTTP request to the MWA API (status code: {status_code})"
+            ) from e
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise self.RequestException(
+                f"The MWA API returned invalid JSON. Raw API response: {response.text}"
+            ) from e
+
+    def _fill_success(self, observation, coords):
+        """
+        Fill the observation's data payload on a successful trigger. The row's
+        status is NOT set here — the primitive's return tuple carries it.
+        """
+        observation.data = {
+            self.namespace: {
+                "configuration": self.CONFIGURATION,
+                "finish": (
+                    timezone.now()
+                    + datetime.timedelta(
+                        seconds=self.nobs * len(self.frequency.split()) * self.exposure
+                        + 120  # 120 is the default calibration time
+                    )
+                ).isoformat(),
+                "pointings": [[c.ra.deg, c.dec.deg] for c in coords],
+                "freqspecs": self.frequency.split(),
+            }
+        }
+
+    def submit_observation(self, observation) -> tuple:
+        """Total contract: returns (status, raw params-or-None, response text)."""
+        try:
+            coords = self.get_pointings(observation.event)
+            if not self.coords_valid(coords):
+                raise self.PreparationException(
+                    "An error occurred attempting to parse RA,Dec values"
+                )
+
+            params = self.build_params(observation, coords)
+            body = self._request(self.TRIGGER_URL, params)
+
+            if isinstance(body, dict) and body.get("success", False):
+                self._fill_success(observation, coords)
+                return (
+                    Observation.Status.SUBMIT_OK,
+                    params,
+                    json.dumps(body, indent=4),
+                )
+
+            raise self.RejectionException(
+                body.get("error", "No reason given")
+                if isinstance(body, dict)
+                else "No reason given"
+            )
+        except Exception as e:  # totality: nothing escapes a primitive
+            return (
+                Observation.Status.SUBMIT_FAILED,
+                None,
+                "".join(traceback.format_exception(e)),
             )
 
+    def update_observation(self, observation) -> tuple:
+        # MWA doesn't have an API to modify observation, but it can attempt to trigger a new
+        # obsrvation which will immediately replace the in-situ observation.
+        try:
+            coords = self.get_pointings(observation.event)
+            if not self.coords_valid(coords):
+                raise self.PreparationException(
+                    "An error occurred attempting to parse RA,Dec values"
+                )
+
+            live_pointings = [
+                SkyCoord(c[0], c[1], unit=("deg", "deg"))
+                for c in observation.data.get(self.namespace, {}).get("pointings", [])
+            ]
+            maxsep = max(
+                (min(c0.separation(c1).deg for c1 in live_pointings) for c0 in coords),
+                default=0.0,
+            )
             if maxsep < self.repointing_threshold:
-                self.log(
-                    "Repointing threshold not met",
-                    f"The proposed pointing is at most {maxsep} degrees apart from the current pointing, "
-                    f"and this does not exceed the repointing threshold ({self.repointing_threshold}).",
+                return (
+                    Observation.Status.UPDATE_SKIPPED,
+                    None,
+                    f"The proposed pointing is at most {maxsep} degrees apart from the "
+                    f"current pointing, which does not exceed the repointing threshold "
+                    f"({self.repointing_threshold}); no update was sent",
                 )
-                raise AbstractTelescope.OverrideException()
-            else:
-                self.log(
-                    "Repointing threshold exceeded",
-                    f"The proposed pointing is at most {maxsep} degrees apart from the current pointing, "
-                    f"and this exceeds the repointing threshold ({self.repointing_threshold}).",
+
+            params = self.build_params(observation, coords)
+            body = self._request(self.TRIGGER_URL, params)
+
+            if isinstance(body, dict) and body.get("success", False):
+                self._fill_success(observation, coords)
+                return (
+                    Observation.Status.UPDATE_OK,
+                    params,
+                    json.dumps(body, indent=4),
                 )
-        else:
-            # Otherwise, use standard control flow for priority
-            super().check_override(current_observation, proposed_observation)
+
+            raise self.RejectionException(
+                body.get("error", "No reason given")
+                if isinstance(body, dict)
+                else "No reason given"
+            )
+        except Exception as e:  # totality: nothing escapes a primitive
+            return (
+                Observation.Status.UPDATE_FAILED,
+                None,
+                "".join(traceback.format_exception(e)),
+            )
+
+    def is_complete(self, observation: Observation) -> bool:
+        # A fresh PENDING claim has no outcome (and no finish) yet.
+        if observation.status == Observation.Status.PENDING:
+            return False
+
+        if timezone.now() > datetime.datetime.fromisoformat(
+            observation.data[self.namespace]["finish"]
+        ):
+            observation.status = Observation.Status.COMPLETE
+            observation.save()
+
+        return observation.status == Observation.Status.COMPLETE
 
 
 class MWACorrelator(MWABase):
     CONFIGURATION = "Correlator"
+    TRIGGER_URL = "http://mro.mwa128t.org/trigger/triggerobs"
 
     ra_path = JXPathField(
         help_text="The (x|j)path to the Right Ascension. This value is set by the most recent matching notice.",
@@ -126,54 +254,10 @@ class MWACorrelator(MWABase):
         except TypeError, ValueError:
             return []
 
-    def prepare_request(self, observation: Observation):
-        if len(observation.pointings) != 1:
-            self.log("An error occurred attempting to parse RA,Dec values:")
-            raise AbstractTelescope.PreparationException()
-
-        self.api_params = dict(
-            project_id=self.projectid,
-            secure_key=self.secure_key,
-            calibrator=True,  # Hard-coded to always make a calibrator observation.
-            ra=observation.pointings[0].ra.deg,
-            dec=observation.pointings[0].dec.deg,
-            avoidsun=True,  # Hard-coded to always place sun in null.
-            freqspecs=json.dumps(self.frequency.split()),
-            tileset=self.tileset,
-            pretend=(not self.trigger.active),
-        )
-        self.log("API params", json.dumps(self.api_params | {"secure_key": "HIDDEN"}, indent=4))
-
-    def make_request(self, observation: Observation):
-        response_data = None
-        try:
-            response = requests.get(
-                "http://mro.mwa128t.org/trigger/triggerobs", params=self.api_params
-            )
-            response.raise_for_status()
-
-            response_data = json.loads(response.text)
-            self.log("Pretty API response", json.dumps(response_data, indent=4))
-        except requests.RequestException as e:
-            status_code = e.response.status_code if e.response is not None else "unknown"
-            self.log(f"An error occurred making the HTTP request to the MWA API (status code: {status_code})")
-            raise AbstractTelescope.RequestException() from e
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            self.log("Raw API response", response.text)
-            self.log("The MWA API returned invalid JSON", e)
-            raise AbstractTelescope.RequestException()
-
-        if isinstance(response_data, dict) and response_data.get("success", False):
-            observation.finish = timezone.now() + datetime.timedelta(
-                seconds=self.nobs * len(self.frequency.split()) * self.exposure
-                + 120  # 120 is the default calibration time
-            )
-        else:
-            raise AbstractTelescope.RejectionException()
-
 
 class MWAVCS(MWABase):
     CONFIGURATION = "VCS"
+    TRIGGER_URL = "http://mro.mwa128t.org/trigger/triggervcs"
 
     ra_path = JXPathField(
         help_text="The (x|j)path to the Right Ascension. This value is set by the most recent matching notice.",
@@ -193,55 +277,11 @@ class MWAVCS(MWABase):
         except TypeError, ValueError:
             return []
 
-    def prepare_request(self, observation: Observation):
-        if len(observation.pointings) != 1:
-            self.log("An error occurred attempting to parse RA,Dec values:")
-            raise AbstractTelescope.PreparationException()
-
-        self.api_params = dict(
-            project_id=self.projectid,
-            secure_key=self.secure_key,
-            calibrator=True,  # Hard-coded to always make a calibrator observation.
-            ra=observation.pointings[0].ra.deg,
-            dec=observation.pointings[0].dec.deg,
-            avoidsun=True,  # Hard-coded to always place sun in null.
-            freqspecs=json.dumps(self.frequency.split()),
-            tileset=self.tileset,
-            pretend=(not self.trigger.active),
-        )
-        self.log("API params", json.dumps(self.api_params | {"secure_key": "HIDDEN"}, indent=4))
-
-    def make_request(self, observation: Observation):
-        response_data = None
-        try:
-            response = requests.get(
-                "http://mro.mwa128t.org/trigger/triggervcs", params=self.api_params
-            )
-            response.raise_for_status()
-
-            response_data = json.loads(response.text)
-            self.log("Pretty API response", json.dumps(response_data, indent=4))
-        except requests.RequestException as e:
-            status_code = e.response.status_code if e.response is not None else "unknown"
-            self.log(f"An error occurred making the HTTP request to the MWA API (status code: {status_code})")
-            raise AbstractTelescope.RequestException() from e
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            self.log("Raw API response", response.text)
-            self.log("The MWA API returned invalid JSON", e)
-            raise AbstractTelescope.RequestException()
-
-        if isinstance(response_data, dict) and response_data.get("success", False):
-            observation.finish = timezone.now() + datetime.timedelta(
-                seconds=self.nobs * len(self.frequency.split()) * self.exposure
-                + 120  # 120 is the default calibration time
-            )
-        else:
-            raise AbstractTelescope.RejectionException()
-
 
 class MWAGW(MWABase):
     CONFIGURATION = "GW"
     SUMMARY_TEMPLATE = "mwa/mwagw-summary.html"
+    TRIGGER_URL = "http://mro.mwa128t.org/trigger/triggervcs"
 
     class SweetSpots:
         MWA = EarthLocation.from_geodetic(
@@ -281,20 +321,16 @@ class MWAGW(MWABase):
         help_text="The (x|j)path to either: a URL to a FITS image; or a FITS image embedded directly in the notice using a Base64 encoding. This value is set by the most recent matching notice.",
     )
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        # Default to dumping the buffer.
-        # This will be set to False if we are overriding a previous MWA GW observation
-        self.dumpbuffer = True
-
     def __str__(self):
         return "MWA GW Configuration"
+
+    def coords_valid(self, coords) -> bool:
+        return len(coords) == 4
 
     def get_pointings(self, event, createdbefore=None):
         skymap = event.querylatest(self.skymap_path, createdbefore)
         if not skymap:
-            self.log("No skymap was found at the specified path.")
+            logger.info("No skymap was found at the specified path.")
             return []
 
         cachekey = f"MWAGW-pointings-{hashlib.sha256(skymap.encode()).hexdigest()}"
@@ -305,28 +341,27 @@ class MWAGW(MWABase):
         try:
             url, index = skymap.split(",")
             URLValidator()(url)
-            self.log(
-                "Skymap looks like a URL; attempting to download",
-                f"skymap={url} index={index}",
+            logger.info(
+                f"Skymap looks like a URL; attempting to download skymap={url} index={index}"
             )
-            skymap = fits.open(BytesIO(requests.get(url).content))[int(index)].data
+            skymap = fits.open(BytesIO(requests.get(url, timeout=10).content))[
+                int(index)
+            ].data
         except ValueError, ValidationError:
-            self.log(
-                "Skymap isn't a URL; assuming it is an embedded FITS object encoded as Base64",
-                f"skymap={skymap}",
+            logger.info(
+                "Skymap isn't a URL; assuming it is an embedded FITS object encoded as Base64"
             )
             try:
                 skymap = Table.read(BytesIO(b64decode(skymap)))
-            except Exception as e:
+            except Exception:
                 logger.warning(f"Unable to parse skymap: skymap={skymap[:250]}")
-                self.log("An error occurred attempting to read the skymap", e)
                 return cache.get_or_set(cachekey, [], timeout=None)
 
         try:
             # Calculate 4 pointings that:
             # - are MWA sweetspots
             # - are chosen greedily in order of the skymap's probability density
-            # - are separated by at least (minsep) degrees
+            # - are separated by at least (minsep) degrees. Stop when we have 4.
 
             # First, list the SkyCoord values of the skymap _in order_ of probability
             # density (highest to lowest)
@@ -336,7 +371,6 @@ class MWAGW(MWABase):
                 ipixs, ah.level_to_nside(levels), order="nested"
             )
             coords = SkyCoord(ras, decs)
-            self.log("Ordered SkyMap coordinates", coords)
 
             # Then: iterate through this list and add a new sweetspot pointing so long as it
             # is separated from any existing pointings by at least (minsep). Stop when we have 4.
@@ -353,105 +387,85 @@ class MWAGW(MWABase):
 
                 if len(pointings) >= 4:
                     break
-        except Exception as e:
+        except Exception:
             logger.warning(
                 f"Unable to generate 4 sweetspot pointings: skymap={skymap[:250]}"
             )
-            self.log(
-                "An error occurred attempting to generate 4 sweetspot pointings",
-                e,
-            )
-            cache.set(cachekey, [])
             return cache.get_or_set(cachekey, [], timeout=None)
-
-        self.log(
-            "Determined 4 MWA sweetspots to observe",
-            ", ".join(f"(Alt={p.alt.deg}° Az={p.az.deg}°)" for p in pointings),
-        )
 
         # Convert from local to sky coordinates
         pointings = [p.transform_to(ICRS()) for p in pointings]
         return cache.get_or_set(cachekey, pointings, timeout=None)
 
-    def prepare_request(self, observation: Observation):
-        if len(observation.pointings) != 4:
-            raise AbstractTelescope.PreparationException()
-
-        self.api_params = dict(
+    def build_params(self, observation, coords) -> dict:
+        return dict(
             project_id=self.projectid,
             secure_key=self.secure_key,
             calibrator=True,  # Hard-coded to always make a calibrator observation.
-            ra=[p.ra.deg for p in observation.pointings],
-            dec=[p.dec.deg for p in observation.pointings],
+            ra=[p.ra.deg for p in coords],
+            dec=[p.dec.deg for p in coords],
             avoidsun=True,  # Hard-coded to always place sun in null.
             freqspecs=json.dumps(self.frequency.split()),
             subarrays=["all_ne", "all_nw", "all_se", "all_sw"],
-            pretend=(not self.trigger.active),
+            pretend=observation.istest,
         )
-        self.log("VCS API params", json.dumps(self.api_params | {"secure_key": "HIDDEN"}, indent=4))
 
-        self.bufferdump_params = dict(
-            project_id=self.projectid,
-            secure_key=self.secure_key,
-            pretend=(not self.trigger.active),
-            start_time=0,  # 0 implies earliest available data
-            obstime=10,  # we will immediately trigger a VCS mode
-        )
-        self.log("Bufferdump API params", json.dumps(self.bufferdump_params | {"secure_key": "HIDDEN"}, indent=4))
+    def submit_observation(self, observation) -> tuple:
+        """
+        GW submit: always dumps the buffer, then triggers. (An update of the
+        same event never dumps — it inherits MWABase.update_observation,
+        which only re-triggers.)
+        """
+        try:
+            coords = self.get_pointings(observation.event)
+            if not self.coords_valid(coords):
+                raise self.PreparationException(
+                    "An error occurred attempting to parse GW skymap pointings"
+                )
 
-    def check_override(self, current_observation, proposed_observation):
-        super().check_override(current_observation, proposed_observation)
-
-        if current_observation.configuration == self.CONFIGURATION:
-            self.log(
-                "Setting dumpbuffer=False",
-                "No buffer dump will be attempted due to pre-existing observation",
-            )
-            self.dumpbuffer = False
-
-    def make_request(self, observation: Observation):
-        # We make a best effort to dump the buffer.
-        # If this fails, we proceed nonetheless to schedule an observation.
-        if self.dumpbuffer:
             try:
                 buffer_response = requests.get(
                     "http://mro.mwa128t.org/trigger/triggerbuffer",
-                    params=self.bufferdump_params,
+                    params=dict(
+                        project_id=self.projectid,
+                        secure_key=self.secure_key,
+                        pretend=observation.istest,
+                        start_time=0,  # 0 implies earliest available data
+                        obstime=10,  # we will immediately trigger a VCS mode
+                    ),
+                    timeout=10,
                 )
                 buffer_response.raise_for_status()
-
                 buffer_data = json.loads(buffer_response.text)
-                self.log("Buffer dump API response", json.dumps(buffer_data, indent=4))
+                buffer_text = json.dumps(buffer_data, indent=4)
             except requests.RequestException as e:
-                status_code = e.response.status_code if e.response is not None else "unknown"
-                self.log(f"An error occurred making the HTTP request to the MWA API (status code: {status_code})")
-                # Don't throw RequestException: still try to schedule VCS observation
-            except (json.JSONDecodeError, UnicodeDecodeError) as e:
-                self.log("Raw buffer dump API response", response.text)
-                self.log("The MWA buffer dump API returned invalid JSON", e)
+                status_code = (
+                    e.response.status_code if e.response is not None else "unknown"
+                )
+                # Don't raise: still try to schedule a VCS observation
+                buffer_text = f"(buffer dump failed; status code: {status_code})"
+            except json.JSONDecodeError, UnicodeDecodeError:
+                buffer_text = "(buffer dump failed; invalid JSON response)"
 
-        response_data = None
-        try:
-            response = requests.get(
-                "http://mro.mwa128t.org/trigger/triggervcs", params=self.api_params
+            params = self.build_params(observation, coords)
+            body = self._request(self.TRIGGER_URL, params)
+
+            if isinstance(body, dict) and body.get("success", False):
+                self._fill_success(observation, coords)
+                return (
+                    Observation.Status.SUBMIT_OK,
+                    params,
+                    f"Buffer dump:\n{buffer_text}\n\nVCS trigger:\n{json.dumps(body, indent=4)}",
+                )
+
+            raise self.RejectionException(
+                body.get("error", "No reason given")
+                if isinstance(body, dict)
+                else "No reason given"
             )
-            response.raise_for_status()
-
-            response_data = json.loads(response.text)
-            self.log("Pretty API response", json.dumps(response_data, indent=4))
-        except requests.RequestException as e:
-            status_code = e.response.status_code if e.response is not None else "unknown"
-            self.log(f"An error occurred making the HTTP request to the MWA API (status code: {status_code})")
-            raise AbstractTelescope.RequestException() from e
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            self.log("Raw API response", response.text)
-            self.log("The MWA API returned invalid JSON", e)
-            raise AbstractTelescope.RequestException()
-
-        if isinstance(response_data, dict) and response_data.get("success", False):
-            observation.finish = timezone.now() + datetime.timedelta(
-                seconds=self.nobs * len(self.frequency.split()) * self.exposure
-                + 120  # 120 is the default calibration time
+        except Exception as e:  # totality: nothing escapes a primitive
+            return (
+                Observation.Status.SUBMIT_FAILED,
+                None,
+                "".join(traceback.format_exception(e)),
             )
-        else:
-            raise AbstractTelescope.RejectionException()

@@ -2,17 +2,15 @@ import datetime
 import itertools
 import logging
 
-from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
 from django.contrib import messages
 from django.contrib.auth import get_user
-from django.forms import modelformset_factory, inlineformset_factory, BaseInlineFormSet
+from django.db.models import Case, IntegerField, Value, When
+from django.forms import modelformset_factory, inlineformset_factory
 from django.shortcuts import (
     get_object_or_404,
-    get_list_or_404,
     render,
-    resolve_url,
     HttpResponseRedirect,
     HttpResponse,
 )
@@ -27,13 +25,27 @@ from tracet.telescope_registry import telescope_registry
 logger = logging.getLogger(__name__)
 
 
+def live_first_ordering():
+    """Ordering expression: live observations first, then terminal, newest first."""
+    return Case(
+        When(
+            status__in=models.Observation.LIVE_STATUSES,
+            then=Value(0),
+        ),
+        default=Value(1),
+        output_field=IntegerField(),
+    )
+
+
 class Home(View):
     def get(self, request):
         # Data used in the summary
         activetriggercount = models.Trigger.objects.filter(active=True).count()
         inactivetriggercount = models.Trigger.objects.filter(active=False).count()
         recentsuccessfulobservation = (
-            models.Observation.objects.filter(status=models.Observation.Status.API_OK)
+            models.Observation.objects.filter(
+                status__in=models.Observation.SUCCESS_STATUSES
+            )
             .order_by("-created")
             .first()
         )
@@ -98,9 +110,13 @@ class NoticeList(View):
 
 class ObservationList(View):
     def get(self, request):
+        # Live observations first, then terminal, newest first within each group
+        base = models.Observation.objects.select_related("event__trigger")
         filter = filters.Observation(
             request.GET,
-            models.Observation.objects.order_by("-created"),
+            base.annotate(live_first=live_first_ordering()).order_by(
+                "live_first", "-created"
+            ),
         )
 
         paginator = Paginator(filter.qs, 100)

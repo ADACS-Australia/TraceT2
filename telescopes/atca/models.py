@@ -1,6 +1,7 @@
 import datetime
 import json
 import logging
+import traceback
 
 from astropy.coordinates import SkyCoord
 from astropy.units import hourangle
@@ -19,6 +20,11 @@ from telescopes.atca.frequencyconfiguration import FrequencyConfigurationField
 
 
 logger = logging.getLogger(__name__)
+
+ATCA_API_URL = (
+    "https://www.narrabri.atnf.csiro.au/cgi-bin/obstools/rapid_response/"
+    "rapidresponse_web_service.py"
+)
 
 
 class ATCA(AbstractTelescope):
@@ -77,8 +83,8 @@ class ATCA(AbstractTelescope):
         )
 
         try:
-            self.make_request(None)  # TODO Remove Observation from make_request
-        except AbstractTelescope.RejectionException as e:
+            self._do_request(self.api_params)
+        except self.RejectionException as e:
             raise ValidationError("The ATCA API returned an error: " + str(e), "atca")
         except Exception:
             # If the request fails for other reasons (e.g. the API is down)
@@ -124,58 +130,98 @@ class ATCA(AbstractTelescope):
             ],
         }
 
-    def prepare_request(self, observation: Observation):
-        if len(observation.pointings) != 1:
-            self.log("An error occurred attempting to parse RA,Dec values:")
-            raise AbstractTelescope.PreparationException()
+    def secrets(self) -> tuple:
+        return (self.authentication_token,)
 
-        istest = not self.trigger.active
+    def submit_observation(self, observation) -> tuple:
+        """
+        Total contract: returns (status, raw params-or-None, response text).
 
-        self.api_params = self.make_params(
-            str(observation.decision.event),
-            observation.pointings[0],
-            istest,
-        )
-        self.log(
-            "API params",
-            json.dumps(self.api_params | {"authToken": "HIDDEN"}, indent=4),
-        )
-
-    def check_override(self, current_observation, proposed_observation):
-        # ATCA observations cannot at present be cancelled and/or repointed
-        self.log(
-            "ATCA repointing refused",
-            "The ATCA telescope is currently not configured to handle repointings.",
-        )
-        raise AbstractTelescope.OverrideException()
-
-    def make_request(self, observation: Observation):
+        ATCA has no real lifecycle yet, so the stand-in clock is MWA's: assume
+        immediate start and count forward from maximum_integration (lag
+        assumed 0) — see telescope-plan.md §2.5.
+        """
         try:
-            response = requests.post(
-                "https://www.narrabri.atnf.csiro.au/cgi-bin/obstools/rapid_response/rapidresponse_web_service.py",
-                json=self.api_params,
+            coords = self.get_pointings(observation.event)
+            if len(coords) != 1:
+                raise self.PreparationException(
+                    "An error occurred attempting to parse RA,Dec values"
+                )
+
+            params = self.make_params(
+                str(observation.event), coords[0], observation.istest
             )
+            body = self._do_request(params)
+
+            if isinstance(body, dict) and body.get("accepted", False):
+                observation.data = {
+                    self.namespace: {
+                        "request_id": body.get("requestId"),
+                        "target_id": body.get("targetId"),
+                        "pointings": [[coords[0].ra.deg, coords[0].dec.deg]],
+                        "finish": (
+                            timezone.now()
+                            + datetime.timedelta(minutes=self.maximum_integration)
+                        ).isoformat(),
+                    }
+                }
+                return (
+                    Observation.Status.SUBMIT_OK,
+                    params,
+                    json.dumps(body, indent=4),
+                )
+
+            if isinstance(body, dict):
+                raise self.RejectionException(body.get("error", "No reason given"))
+            raise TypeError(
+                f"Unexpected (non-dict) response from the ATCA API: {str(body)[:500]}"
+            )
+        except Exception as e:  # totality: nothing escapes a primitive
+            return (
+                Observation.Status.SUBMIT_FAILED,
+                None,
+                "".join(traceback.format_exception(e)),
+            )
+
+    def update_observation(self, observation) -> tuple:
+        # TODO: To replace with a call to modfiy observation one the API is available.
+        return (
+            Observation.Status.UPDATE_FAILED,
+            None,
+            "ATCA cannot yet modify a scheduled observation: modify_target is "
+            "unimplemented (telescope-plan.md Phase 3). The live observation "
+            "keeps its current pointings.",
+        )
+
+    def _do_request(self, params) -> object:
+        response = None
+        try:
+            response = requests.post(ATCA_API_URL, json=params, timeout=10)
             response.raise_for_status()
 
-            response = json.loads(response.text)
-            self.log("Pretty API Response", json.dumps(response, indent=4))
+            return json.loads(response.text)
         except requests.RequestException as e:
             status_code = (
                 e.response.status_code if e.response is not None else "unknown"
             )
-            self.log(
+            raise self.RequestException(
                 f"An error occurred making the HTTP request to the ATCA API (status code: {status_code})"
-            )
-            raise AbstractTelescope.RequestException() from e
+            ) from e
         except json.JSONDecodeError as e:
-            self.log("Raw API response", response.text)
-            self.log("The ATCA API returned invalid JSON", e)
-            raise AbstractTelescope.RequestException()
+            raise self.RequestException(
+                f"The ATCA API returned invalid JSON. Raw API response: {response.text}"
+            ) from e
 
-        if isinstance(response, dict) and response.get("accepted", False):
-            # TODO: Save the request ID
-            pass
-        else:
-            raise AbstractTelescope.RejectionException(
-                response.get("error", "No reason given")
-            )
+    def is_complete(self, observation: Observation) -> bool:
+        # A fresh PENDING claim has no outcome (and no finish) yet.
+        if observation.status == Observation.Status.PENDING:
+            return False
+
+        # TODO: To be replaced with a status query once the API is available
+        if timezone.now() > datetime.datetime.fromisoformat(
+            observation.data[self.namespace]["finish"]
+        ):
+            observation.status = Observation.Status.COMPLETE
+            observation.save()
+
+        return observation.status == Observation.Status.COMPLETE

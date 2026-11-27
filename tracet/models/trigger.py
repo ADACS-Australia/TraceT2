@@ -3,19 +3,16 @@ import logging
 from typing import Optional
 from urllib import parse as urlparse
 
-from astropy.coordinates import SkyCoord
 import dateutil
 
 from django.db import models
 from django.contrib.auth import get_user_model
-from django.core import mail
 from django.urls import reverse
-from django.utils import timezone
 
-from tracet.models.conditions import Decision, ExpirationCondition
+from tracet.models.conditions import ExpirationCondition
 from tracet.fields import JXPathField
-from tracet.models.observation import Observation
 from tracet.models.notice import Notice
+from tracet.models.observation import Observation
 from tracet.models.telescope import AbstractTelescope
 
 logger = logging.getLogger(__name__)
@@ -112,9 +109,7 @@ class Trigger(models.Model):
 
     def get_last_attempted_observation(self):
         return (
-            Observation.objects.filter(decision__event__trigger__id=self.id)
-            .order_by("-created")
-            .first()
+            Observation.objects.filter(event__trigger=self).order_by("-created").first()
         )
 
 

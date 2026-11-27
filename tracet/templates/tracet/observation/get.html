@@ -9,28 +9,53 @@
 
 <table class="left-align">
     <tr><th>Created</th><td>{{ observation.created | iso8601 }}</td></tr>
-    <tr><th>Finish</th><td>{{ observation.finish | iso8601 }}</td></tr>
-    <tr><th>Trigger</th><td><a href="{{ observation.decision.event.trigger.get_absolute_url }}">{{ observation.decision.event.trigger.name }}</a></td></tr>
-    <tr><th>Event</th><td><a href="{{ observation.decision.event.get_absolute_url }}">{{ observation.decision.event.eventid }}</a></td></tr>
+    <tr><th>Trigger</th><td><a href="{{ observation.event.trigger.get_absolute_url }}">{{ observation.event.trigger.name }}</a></td></tr>
+    <tr><th>Event</th><td><a href="{{ observation.event.get_absolute_url }}">{{ observation.event.eventid }}</a></td></tr>
     <tr><th>Observatory</th><td>{{ observation.observatory }}</td></tr>
     <tr><th>Configuration</th><td>{{ observation.configuration | default:"&mdash;" }}</td></tr>
     <tr>
         <th>Pointing(s)</th>
         <td>
-            {% for p in observation.pointings %}
-                ({{ p.ra.deg | floatformat:3 }}&deg;, {{ p.dec.deg | floatformat:3 }}&deg;)
+            {% for payload in observation.data.values %}
+                {% for p in payload.pointings %}
+                    ({{ p.0 | floatformat:3 }}&deg;, {{ p.1 | floatformat:3 }}&deg;)
+                {% endfor %}
             {% empty %}
                 &mdash;
             {% endfor %}
         </td>
     </tr>
-    <tr><th>Status</th><td>{{ observation.get_status_display }}</td></tr>
+    <tr><th>Status</th><td><span class="observation-status {{ observation.status }}" title="{{ observation.get_status_display }}">{{ observation.get_status_display }}</span></td></tr>
     <tr><th>Is test</th><td>{{ observation.get_istest_display }}</td></tr>
 </table>
 
 <h2>Log</h2>
 
-<pre style="max-width: unset;"><samp style="max-width: unset; overflow: scroll;">{{ observation.log }}</samp></pre>
-
+<table class="left-align">
+    <thead>
+        <tr><th>Time</th><th>Status</th><th>Payload / Response</th></tr>
+    </thead>
+    <tbody>
+        {% for log in observation.logs.all %}
+            <tr>
+                <td><code>{{ log.created | iso8601 }}</code></td>
+                <td><span class="observation-status {{ log.status }}" title="{{ log.get_status_display }}">{{ log.get_status_display }}</span></td>
+                <td>
+                    {% if log.request or log.response %}
+                        <details>
+                            <summary>Payload</summary>
+                            {% if log.request %}<pre style="max-width: unset;"><samp style="max-width: unset; overflow: scroll;">{{ log.request }}</samp></pre>{% endif %}
+                            {% if log.response %}<pre style="max-width: unset;"><samp style="max-width: unset; overflow: scroll;">{{ log.response }}</samp></pre>{% endif %}
+                        </details>
+                    {% else %}
+                        &mdash;
+                    {% endif %}
+                </td>
+            </tr>
+        {% empty %}
+            <tr><td colspan=3 style="text-align: center;">No log entries.</td></tr>
+        {% endfor %}
+    </tbody>
+</table>
 
 {% endblock %}

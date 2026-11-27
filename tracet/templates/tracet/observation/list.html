@@ -17,11 +17,11 @@
 
 <table class="left-align">
     <thead>
-        <tr><th>Created</th><th>Trigger</th><th>Event ID</th><th>Observatory</th><th>Config</th></th><th>Status</th><th>Log</th></tr>
+        <tr><th>Created</th><th>Trigger</th><th>Event ID</th><th>Observatory</th><th>Config</th><th>Status</th><th></th></tr>
     </thead>
     <tbody>
         {% for observation in observations %}
-            {% with event=observation.decision.event trigger=observation.decision.event.trigger %}
+            {% with event=observation.event trigger=observation.event.trigger %}
                 <tr>
                     <td><code>{{ observation.created | iso8601 }}</code></td>
                     <td><a href="{{trigger.get_absolute_url }}">{{ trigger.name }}</a></td>

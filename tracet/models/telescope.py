@@ -1,14 +1,14 @@
+import datetime
 import logging
-import traceback
 
 from astropy.coordinates import SkyCoord
 
-from django.db import models
+from django.db import models, transaction
 from django.template.loader import render_to_string
 from django.utils import timezone
 
 import tracet.models
-from tracet.models.observation import Observation
+from tracet.models.observation import Observation, ObservationLog, PENDING_TIMEOUT
 
 
 logger = logging.getLogger(__name__)
@@ -19,26 +19,33 @@ class AbstractTelescope(models.Model):
     Base class for telescope integrations.
 
     Concrete subclasses (ATCA, MWACorrelator, etc.) are linked to a Trigger
-    via a one-to-one relationship. When a Decision passes, the telescope's
-    ``create_observation`` method runs: it extracts pointings from the Event,
-    prepares the API request, checks for clashing observations, and fires
-    the request. The ``_logs`` accumulator captures what happened at each
-    step and is written to the Observation record on success or failure.
+    via a one-to-one relationship. When a Decision concludes, the shared
+    `handle_decision` routes the decision; the concrete telescopes, meanwhile,
+    implement the primitives (``get_pointings``/``submit_observation``/``update_observation``).
+
+    Choreography rules:
+
+    1. A decision is immediately created inside of a transaction (and before
+       anything else) with the status PENDING. This essentially blocks any
+       other observations with this telescope occurring.
+    2. A log row is only ever written after its Observation has a PK.
+    3. handle_decision catches nothing. Totality is achieved by the
+       primitives being total: they convert every exception they can cause
+       (HTTP timeouts included) into *_FAILED + text.
+    4. There can be at most one live Observation (live == not failed or complete).
+       This is enforced by write serialization (SQLite WAL + IMMEDIATE).
     """
 
     class Meta:
         abstract = True
 
-    class PreparationException(BaseException):
+    class PreparationException(Exception):
         pass
 
-    class OverrideException(BaseException):
+    class RequestException(Exception):
         pass
 
-    class RequestException(BaseException):
-        pass
-
-    class RejectionException(BaseException):
+    class RejectionException(Exception):
         pass
 
     OBSERVATORY = ""
@@ -49,96 +56,203 @@ class AbstractTelescope(models.Model):
         "tracet.Trigger", related_name="%(class)s", on_delete=models.CASCADE
     )
 
-    def __init__(self, *args, **kwargs):
-        self._logs = []
-        return super().__init__(*args, **kwargs)
+    @property
+    def namespace(self) -> str:
+        """The key under which this telescope stores its payloads in Observation.data."""
+        return self.OBSERVATORY.lower()
 
-    def log(self, title: str, message: str | BaseException | None = None):
-        timestamp = timezone.now().isoformat()
-        self._logs.append("\n" + timestamp + ": " + title + "\n")
+    def secrets(self) -> tuple:
+        """Secret values to scrub from anything stored at log-write time."""
+        return ()
 
-        if issubclass(type(message), BaseException):
-            self._logs.extend(
-                ["> " + line.strip() for line in traceback.format_exception(message)]
-            )
-        elif message is not None:
-            self._logs.extend(["> " + line for line in str(message).splitlines()])
+    def redact(self, payload):
+        """
+        Walks the request JSON and replaces any value equal to an entry of
+        ``secrets()`` with "HIDDEN"; on plain text (the response) it
+        substring-replaces. This is to protect against leaking private keys
+        into ObservationLog rows and formalises it here to avoid ad-hoc sanitising
+        per Telescope.
+        """
+        secrets = [str(secret) for secret in self.secrets() if secret]
 
-    def get_log(self) -> str:
-        return "\n".join(self._logs).strip()
+        def scrub(value):
+            if isinstance(value, dict):
+                return {k: scrub(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [scrub(v) for v in value]
+            if isinstance(value, str):
+                for secret in secrets:
+                    value = value.replace(secret, "HIDDEN")
+            return value
 
-    def create_observation(self, decision) -> Observation:
-        observation = Observation(
-            decision=decision,
-            observatory=self.OBSERVATORY,
-            configuration=self.CONFIGURATION,
-            priority=decision.event.trigger.priority,
-            istest=(not self.trigger.active),
-            log="",
-        )
+        return scrub(payload)
 
-        try:
-            observation.pointings = self.get_pointings(decision.event)
-            self.prepare_request(observation)
+    def get_pointings(
+        self, event: tracet.models.Event, createdbefore=None
+    ) -> list[SkyCoord]:
+        """Notice payload → coordinates. Pure (still used by SIMULATED display)."""
+        raise NotImplementedError
 
-            current_observation = (
+    def coords_valid(self, coords: list[SkyCoord]) -> bool:
+        """Whether these pointings can form this telescope's request."""
+        return len(coords) == 1
+
+    def submit_observation(self, observation: Observation) -> tuple:
+        """
+        Submit the observation request to the telescope.
+
+        Returns:   ``(Observation.Status, params_or_None, response_text)``
+
+        A telescope may use Observation.data to store stateful information.
+        This method must never raise an exception: every exception it can cause
+        must become a SUBMIT_FAILED + text.
+        """
+        raise NotImplementedError
+
+    def update_observation(self, observation: Observation) -> tuple:
+        """
+        Modify the live observation.
+
+        Return ``(UPDATE_OK | UPDATE_FAILED | UPDATE_SKIPPED, params_or_None,
+        response_text)``. UPDATE_OK may also update observation.data if needed.
+        """
+        raise NotImplementedError
+
+    def is_complete(self, observation: Observation) -> bool:
+        """
+        Check the status of a live observation.
+
+        If complete, mark as complete and save the new status. Return boolean value.
+        """
+        raise NotImplementedError
+
+    def handle_decision(self, decision) -> Observation:
+        # Create a PENDING observation only if there are no other
+        # live observations.
+        with transaction.atomic():
+            live = (
                 Observation.objects.filter(
-                    status=Observation.Status.API_OK,
                     observatory=self.OBSERVATORY,
-                    finish__gte=timezone.now(),
-                    istest=observation.istest,  # Test and non-test observations do not see each other
+                    istest=(not self.trigger.active),
+                    status__in=Observation.LIVE_STATUSES,
                 )
-                .order_by("-finish")
+                .order_by("-created", "-id")
                 .first()
             )
 
-            if current_observation is not None:
-                self.check_override(current_observation, observation)
+            # Mark pending observations as failed if they have expired
+            if (
+                live
+                and live.status == Observation.Status.PENDING
+                and timezone.now()
+                >= live.created + datetime.timedelta(seconds=PENDING_TIMEOUT)
+            ):
+                live.status = Observation.Status.SUBMIT_FAILED
+                live.save()
+                live = None
 
-            self.make_request(observation)
-            observation.status = Observation.Status.API_OK
-        except AbstractTelescope.PreparationException:
-            observation.status = Observation.Status.DATA_FAILURE
-        except AbstractTelescope.OverrideException:
-            observation.status = Observation.Status.CLASH
-        except AbstractTelescope.RequestException:
-            observation.status = Observation.Status.REQUEST_FAILURE
-        except AbstractTelescope.RejectionException:
-            observation.status = Observation.Status.API_FAILURE
-        except Exception as e:
-            self.log(
-                "An unknown exception was thrown during AbstractTelescope.create_observation()",
-                e,
+            # Check whether status is actually completed (ie. it's stale)
+            if live is not None and self.is_complete(live):
+                live = None
+
+            if live is not None:
+                # It looks like we have a real live observation in progress.
+                # Three options:
+                #   1. This decision relates to a different event: BLOCK
+                #   2. It's ours and the observation request is still pending: BLOCK
+                #   3. It's ours and its in progress: UPDATE
+                if live.event_id != decision.event_id:
+                    return self._block(
+                        decision,
+                        f"refused: occupied by observation {live.id} "
+                        f"(live as {live.get_status_display()})",
+                    )
+                if live.status == Observation.Status.PENDING:
+                    return self._block(
+                        decision,
+                        f"refused: prior request for this event is still pending "
+                        f"(observation {live.id})",
+                    )
+                mode, target = "update", live
+            else:
+                # There's no observation in progress.
+                # Two options:
+                #   1. We've already completed an observation. In which case: BLOCK
+                #   2. It's time to observe! Create a PENDING observation as a placeholder.
+                gate = Observation.objects.filter(
+                    event=decision.event, status=Observation.Status.COMPLETE
+                ).first()
+                if gate is not None:
+                    return self._block(
+                        decision,
+                        f"refused: event already observed (observation {gate.id})",
+                    )
+                target = Observation(
+                    event=decision.event,
+                    observatory=self.OBSERVATORY,
+                    istest=(not self.trigger.active),
+                    decision=decision,
+                    status=Observation.Status.PENDING,
+                    data={},
+                )
+                target.save()
+                mode = "submit"
+
+        # Either: create a new observation if none currently exists
+        # OR update and modify an existing observation if it belongs to
+        # our event.
+        if mode == "submit":
+            status, request, response = self.submit_observation(target)
+        else:
+            status, request, response = self.update_observation(target)
+
+        # Save out the results to Observation as well as ObservationLog.
+        with transaction.atomic():
+            current = Observation.objects.get(pk=target.pk)
+            if current.status not in Observation.LIVE_STATUSES or (
+                mode == "submit" and current.status != Observation.Status.PENDING
+            ):
+                # The row was retired or timed out while the telescope API was in
+                # flight — the outcome is too late to apply.
+                logger.warning(
+                    f"Late outcome dropped for observation {target.id}: {status}"
+                )
+                return current
+
+            # Save any changes to data
+            current.data = target.data
+            current.status = status
+            current.save()
+
+            # And log the request
+            ObservationLog.objects.create(
+                observation=current,
+                decision=decision,
+                status=status,
+                request=self.redact(request),
+                response=self.redact(response),
             )
+            return current
 
-            observation.status = Observation.Status.UNKNOWN_FAILURE
-
-        observation.log = self.get_log()
-        observation.save()
-        return observation
-
-    def get_pointings(self, event: tracet.models.Event) -> list[SkyCoord]:
-        raise NotImplementedError
-
-    def prepare_request(self, observation: Observation) -> None:
-        raise NotImplementedError()
-
-    def make_request(self, observation: Observation) -> None:
-        raise NotImplementedError()
-
-    def check_override(
-        self, current_observation: Observation, proposed_observation: Observation
-    ) -> None:
-        # Lower numeric priority = higher priority. Only strictly higher-priority
-        # observations (lower number) may override.
-        if proposed_observation.priority >= current_observation.priority:
-            self.log(
-                "Preexisting observation blocks override",
-                f"Current observation (id={current_observation.id}) has priority "
-                f"{current_observation.priority} <= proposed priority "
-                f"{proposed_observation.priority}",
-            )
-            raise AbstractTelescope.OverrideException()
+    def _block(self, decision, reason) -> Observation:
+        """Refusals are recorded. Called inside the claim transaction."""
+        blocked = Observation(
+            event=decision.event,
+            observatory=self.OBSERVATORY,
+            istest=(not self.trigger.active),
+            decision=decision,
+            status=Observation.Status.BLOCKED,
+            data={},
+        )
+        blocked.save()
+        ObservationLog.objects.create(
+            observation=blocked,
+            decision=decision,
+            status=Observation.Status.BLOCKED,
+            request=None,
+            response=self.redact(reason),
+        )
+        return blocked
 
     def summary(self) -> str:
         return render_to_string(self.SUMMARY_TEMPLATE, {"telescope": self})

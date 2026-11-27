@@ -311,12 +311,20 @@ span.stream-status.off {
     color: white;
     text-decoration: none;
 
-    &.api_ok {
+    /* A filed observation (live or completed) is a success. Rows still live
+       after a failed *update* count: the job is in effect. */
+    &.submit_ok,
+    &.update_ok,
+    &.update_skipped,
+    &.update_failed,
+    &.complete {
         background-color: var(--color-ok);
     }
 
-    &.clash {
-        background-color: var(--color-maybe);
+    /* An in-flight claim and a refusal are neither pass nor fail — neutral. */
+    &.pending,
+    &.blocked {
+        background-color: var(--color-disabled);
     }
 }
 

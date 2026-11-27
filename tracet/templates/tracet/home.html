@@ -13,7 +13,7 @@
     <aside>
         <h2>Summary</h2>
 
-        {% with obs=recentsuccessfulobservation event=recentsuccessfulobservation.decision.event %}
+        {% with obs=recentsuccessfulobservation event=recentsuccessfulobservation.event %}
             <p>
                 There are <strong>{{ activetriggercount | default:"no" }} active triggers</strong> (and {{ inactivetriggercount }} inactive).
                 {% if obs %}
@@ -95,7 +95,7 @@
             </thead>
             <tbody>
                 {% for observation in observations %}
-                    {% with event=observation.decision.event trigger=observation.decision.event.trigger %}
+                    {% with event=observation.event trigger=observation.event.trigger %}
                         <tr>
                             <td>
                                 <time datetime="{{ observation.created | iso8601 }}" title="{{ observation.created | iso8601 }}">
