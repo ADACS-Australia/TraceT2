@@ -733,6 +733,35 @@ class CoreTreeTest(BaseTestCase):
             f"occupied by observation {blocker.id}", blocked.logs.get().response
         )
 
+    def test_manual_does_not_override_another_events_live_observation(self):
+        """Bypassing the COMPLETE gate does not mean bypassing live occupancy."""
+        self.create_notice(
+            topic=self.trigger_json.topics.first(),
+            offset=1,
+            payload=self.get_json(event_id="evt-live"),
+        )
+        blocker = models.Observation.objects.get()
+
+        # A notice for another event is refused; a MANUAL decision for that
+        # same other event must be refused too.
+        self.create_notice(
+            topic=self.trigger_json.topics.first(),
+            offset=2,
+            payload=self.get_json(event_id="evt-other"),
+        )
+        other = models.Event.objects.get(eventid="evt-other")
+        manual = models.Decision.objects.create(
+            event=other, source=models.Decision.Source.MANUAL
+        )
+        manual.process()
+
+        blocked = models.Observation.objects.order_by("-created").first()
+        self.assertEqual(blocked.status, models.Observation.Status.BLOCKED)
+        self.assertEqual(blocked.decision, manual)
+        self.assertIn(
+            f"occupied by observation {blocker.id}", blocked.logs.get().response
+        )
+
     def test_same_event_update_mutates_the_same_row(self):
         """live, same event → UPDATE_OK: this row's pointings + finish move."""
         self.create_notice(
@@ -895,8 +924,8 @@ class CoreTreeTest(BaseTestCase):
             any("Late outcome dropped" in r.getMessage() for r in captured.records)
         )
 
-    def test_complete_gates_its_event_forever(self):
-        """COMPLETE gates its event forever — for auto and MANUAL decisions."""
+    def test_complete_gates_its_event_for_automatic_decisions(self):
+        """A COMPLETE observation blocks later automatic decisions on its event."""
         self.create_notice(
             topic=self.trigger_json.topics.first(),
             offset=1,
@@ -920,14 +949,155 @@ class CoreTreeTest(BaseTestCase):
         self.assertEqual(auto.status, models.Observation.Status.BLOCKED)
         self.assertIn("already observed", auto.logs.get().response)
 
-        # MANUAL decision on the same event: same gate.
+    def test_manual_retrigger_bypasses_complete_gate(self):
+        """A MANUAL decision may re-observe an event that already completed."""
+        self.create_notice(
+            topic=self.trigger_json.topics.first(),
+            offset=1,
+            payload=self.get_json(event_id="evt-redo"),
+        )
+        first = models.Observation.objects.get()
+        payload = first.data[self.NAMESPACE]
+        payload["finish"] = (timezone.now() - datetime.timedelta(minutes=1)).isoformat()
+        first.save()
+
         manual = models.Decision.objects.create(
-            event=self.fresh_event(obs.event.id),
+            event=self.fresh_event(first.event.id),
             source=models.Decision.Source.MANUAL,
         )
         manual.process()
-        self.assertEqual(models.Observation.objects.count(), 3)
-        self.assertEqual(manual.observation.status, models.Observation.Status.BLOCKED)
+
+        # The live row flipped to COMPLETE; the manual decision then filed a
+        # brand-new observation instead of being blocked.
+        first.refresh_from_db()
+        self.assertEqual(first.status, models.Observation.Status.COMPLETE)
+        self.assertEqual(models.Observation.objects.count(), 2)
+        filed = models.Observation.objects.order_by("-created").first()
+        self.assertEqual(filed.status, models.Observation.Status.SUBMIT_OK)
+        self.assertEqual(filed.event_id, first.event_id)
+        self.assertEqual(filed.decision, manual)
+        self.assertEqual(manual.observation, filed)
+        self.assertEqual(manual.created_observations.count(), 1)
+
+    def test_test_complete_does_not_gate_real_automatic(self):
+        """A COMPLETE test observation must not block a real automatic decision."""
+        trigger = self.fresh_trigger(self.trigger_json.id)
+        trigger.active = False
+        trigger.save()
+
+        self.create_notice(
+            topic=self.trigger_json.topics.first(),
+            offset=1,
+            payload=self.get_json(event_id="evt-world"),
+        )
+        test_obs = models.Observation.objects.get()
+        self.assertTrue(test_obs.istest)
+        payload = test_obs.data[self.NAMESPACE]
+        payload["finish"] = (timezone.now() - datetime.timedelta(minutes=1)).isoformat()
+        test_obs.save()
+
+        # Complete it; the test-world gate still refuses test decisions.
+        self.create_notice(
+            topic=self.trigger_json.topics.first(),
+            offset=2,
+            payload=self.get_json(event_id="evt-world"),
+        )
+        test_obs.refresh_from_db()
+        self.assertEqual(test_obs.status, models.Observation.Status.COMPLETE)
+        self.assertEqual(
+            models.Observation.objects.order_by("-created").first().status,
+            models.Observation.Status.BLOCKED,
+        )
+
+        # Back in the real world the same event is unobserved: submit.
+        trigger.active = True
+        trigger.save()
+        self.create_notice(
+            topic=self.trigger_json.topics.first(),
+            offset=3,
+            payload=self.get_json(event_id="evt-world"),
+        )
+        real = models.Observation.objects.order_by("-created").first()
+        self.assertFalse(real.istest)
+        self.assertEqual(real.status, models.Observation.Status.SUBMIT_OK)
+
+    def test_real_complete_does_not_gate_test_automatic(self):
+        """A COMPLETE real observation must not block a test automatic decision."""
+        self.create_notice(
+            topic=self.trigger_json.topics.first(),
+            offset=1,
+            payload=self.get_json(event_id="evt-world"),
+        )
+        real_obs = models.Observation.objects.get()
+        self.assertFalse(real_obs.istest)
+        payload = real_obs.data[self.NAMESPACE]
+        payload["finish"] = (timezone.now() - datetime.timedelta(minutes=1)).isoformat()
+        real_obs.save()
+
+        # Complete it; the real-world gate still refuses real decisions.
+        self.create_notice(
+            topic=self.trigger_json.topics.first(),
+            offset=2,
+            payload=self.get_json(event_id="evt-world"),
+        )
+        real_obs.refresh_from_db()
+        self.assertEqual(real_obs.status, models.Observation.Status.COMPLETE)
+        self.assertEqual(
+            models.Observation.objects.order_by("-created").first().status,
+            models.Observation.Status.BLOCKED,
+        )
+
+        # In the test world the same event is unobserved: submit.
+        trigger = self.fresh_trigger(self.trigger_json.id)
+        trigger.active = False
+        trigger.save()
+        self.create_notice(
+            topic=self.trigger_json.topics.first(),
+            offset=3,
+            payload=self.get_json(event_id="evt-world"),
+        )
+        test_obs = models.Observation.objects.order_by("-created").first()
+        self.assertTrue(test_obs.istest)
+        self.assertEqual(test_obs.status, models.Observation.Status.SUBMIT_OK)
+
+    def test_manual_test_retrigger_ignores_real_complete(self):
+        """The worlds stay split for MANUAL: a test retrigger never sees a real
+        COMPLETE (and vice versa)."""
+        self.create_notice(
+            topic=self.trigger_json.topics.first(),
+            offset=1,
+            payload=self.get_json(event_id="evt-world"),
+        )
+        real_obs = models.Observation.objects.get()
+        payload = real_obs.data[self.NAMESPACE]
+        payload["finish"] = (timezone.now() - datetime.timedelta(minutes=1)).isoformat()
+        real_obs.save()
+
+        # Flip the real row to COMPLETE via a real automatic decision.
+        self.create_notice(
+            topic=self.trigger_json.topics.first(),
+            offset=2,
+            payload=self.get_json(event_id="evt-world"),
+        )
+        real_obs.refresh_from_db()
+        self.assertEqual(real_obs.status, models.Observation.Status.COMPLETE)
+
+        trigger = self.fresh_trigger(self.trigger_json.id)
+        trigger.active = False
+        trigger.save()
+
+        manual = models.Decision.objects.create(
+            event=self.fresh_event(real_obs.event.id),
+            source=models.Decision.Source.MANUAL,
+        )
+        manual.process()
+
+        filed = models.Observation.objects.order_by("-created").first()
+        self.assertTrue(filed.istest)
+        self.assertEqual(filed.status, models.Observation.Status.SUBMIT_OK)
+        self.assertEqual(filed.decision, manual)
+        real_obs.refresh_from_db()
+        self.assertEqual(real_obs.status, models.Observation.Status.COMPLETE)
 
     def test_blocked_gates_nothing(self):
         """After the occupying job completes, the blocked event submits normally."""
@@ -1093,6 +1263,20 @@ class ManualDispatchTest(BaseTestCase):
         manual = obs.logs.order_by("-created").first()
         self.assertEqual(manual.decision.source, models.Decision.Source.MANUAL)
         self.assertEqual(obs.status, models.Observation.Status.UPDATE_SKIPPED)
+
+    def test_manual_fail_still_does_not_dispatch(self):
+        """MANUAL promotes MAYBE→PASS but never overrides a FAIL."""
+        event = models.Event.objects.create(
+            trigger=self.fresh_trigger(self.trigger_json.id),
+            eventid="evt-empty",
+        )
+        manual = models.Decision.objects.create(
+            event=event, source=models.Decision.Source.MANUAL
+        )
+        # No notices → a synthetic FAIL factor; MANUAL does not promote FAIL.
+        self.assertEqual(manual.conclusion, Vote.FAIL)
+        manual.process()
+        self.assertEqual(models.Observation.objects.count(), 0)
 
     def test_simulated_decision_never_dispatches(self):
         """TriggerView's simulated Decision.get_or_create never fires a telescope."""

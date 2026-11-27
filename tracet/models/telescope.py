@@ -179,14 +179,22 @@ class AbstractTelescope(models.Model):
                 # Two options:
                 #   1. We've already completed an observation. In which case: BLOCK
                 #   2. It's time to observe! Create a PENDING observation as a placeholder.
-                gate = Observation.objects.filter(
-                    event=decision.event, status=Observation.Status.COMPLETE
-                ).first()
-                if gate is not None:
-                    return self._block(
-                        decision,
-                        f"refused: event already observed (observation {gate.id})",
-                    )
+                #
+                # A MANUAL retrigger deliberately bypasses the completed-event
+                # gate: a human may re-observe an event that already completed.
+                # The gate is istest-scoped, like the live-row query above, so
+                # test and real observations never gate each other.
+                if decision.source != tracet.models.Decision.Source.MANUAL:
+                    gate = Observation.objects.filter(
+                        event=decision.event,
+                        istest=(not self.trigger.active),
+                        status=Observation.Status.COMPLETE,
+                    ).first()
+                    if gate is not None:
+                        return self._block(
+                            decision,
+                            f"refused: event already observed (observation {gate.id})",
+                        )
                 target = Observation(
                     event=decision.event,
                     observatory=self.OBSERVATORY,

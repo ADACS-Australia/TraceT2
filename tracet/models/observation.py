@@ -15,9 +15,12 @@ class Observation(models.Model):
     telescope and tracks the lifecyle of the request.
 
     One live row per (observatory, istest) at a time; a COMPLETE row
-    additionally gates *its event* forever (later decisions on that event,
-    auto or MANUAL, are BLOCKED too). SUBMIT_FAILED does not gate (retry
-    allowed); BLOCKED gates nothing. A live row is a job in effect: an
+    additionally gates *its event* for automatic decisions forever (later
+    automatic decisions on that event are BLOCKED too). MANUAL decisions
+    bypass that gate — a human may re-observe a completed event — but still
+    respect live occupancy. Test and real observations are separate worlds:
+    every routing check is scoped by ``istest``. SUBMIT_FAILED does not gate
+    (retry allowed); BLOCKED gates nothing. A live row is a job in effect: an
     allowed modification mutates THIS row (the wire job behind it may
     physically be replaced — that is a primitive implementation detail,
     invisible to the model).
