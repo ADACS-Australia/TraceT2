@@ -7,17 +7,15 @@ from django.db import models
 from django.utils import timezone
 
 from tracet.models.observation import Observation
-from tracet.models.telescope import AbstractTelescope
+from tracet.models.telescope import AbstractTelescope, RaDecPointingMixin
 
 
-class Telescope(AbstractTelescope):
+class Telescope(RaDecPointingMixin, AbstractTelescope):
     """Stub telescope for integration tests. Same total contract as the real ones."""
 
     OBSERVATORY = "TestObservatory"
     CONFIGURATION = "TestConfig"
 
-    ra_path = models.CharField()
-    dec_path = models.CharField()
     reject = models.BooleanField(
         default=False,
         help_text="If True, submit_observation returns SUBMIT_FAILED with a rejection text.",
@@ -37,14 +35,6 @@ class Telescope(AbstractTelescope):
 
     def __str__(self):
         return f"TestTelescope(trigger={self.trigger.id})"
-
-    def get_pointings(self, event, createdbefore=None):
-        try:
-            ra = float(event.querylatest(self.ra_path, createdbefore))
-            dec = float(event.querylatest(self.dec_path, createdbefore))
-            return [SkyCoord(ra, dec, unit="deg")]
-        except ValueError, TypeError:
-            return []
 
     def submit_observation(self, observation) -> tuple:
         try:

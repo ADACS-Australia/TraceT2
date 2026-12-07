@@ -59,6 +59,8 @@ class UWLForm(MurriyangBaseForm):
         fields = [
             "program",
             "api_token",
+            "ra_path",
+            "dec_path",
             "duration",
             "sky_frequency",
             "cal_signal",
@@ -96,6 +98,8 @@ class CryoPAFForm(MurriyangBaseForm):
         fields = [
             "program",
             "api_token",
+            "ra_path",
+            "dec_path",
             "duration",
             "filter_band",
             "stream",

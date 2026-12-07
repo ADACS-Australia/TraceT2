@@ -14,8 +14,8 @@ from django.db import models
 from django.utils import timezone
 from django.utils.safestring import mark_safe
 
-from tracet.fields import EncryptedTextField, JXPathField
-from tracet.models import AbstractTelescope, Observation
+from tracet.fields import EncryptedTextField
+from tracet.models import AbstractTelescope, Observation, RaDecPointingMixin
 from telescopes.atca.frequencyconfiguration import FrequencyConfigurationField
 
 
@@ -27,19 +27,13 @@ ATCA_API_URL = (
 )
 
 
-class ATCA(AbstractTelescope):
+class ATCA(RaDecPointingMixin, AbstractTelescope):
     OBSERVATORY = "ATCA"
     CONFIGURATION = ""
     SUMMARY_TEMPLATE = "atca/summary.html"
 
     project_code = models.CharField(max_length=500)
     authentication_token = EncryptedTextField(null=True)
-    ra_path = JXPathField(
-        help_text="The (x|j)path to the Right Ascension. This value is set by the most recent matching notice.",
-    )
-    dec_path = JXPathField(
-        help_text="The (x|j)path to the Declination. This value is set by the most recent matching notice.",
-    )
     frequency_configuration = FrequencyConfigurationField(
         help_text=mark_safe(
             "The observation frequency configuration provided: central frequency [MHz] "
@@ -92,14 +86,6 @@ class ATCA(AbstractTelescope):
             logger.warning(
                 "The ATCA API could not be reached to perform telescope configuration validation"
             )
-
-    def get_pointings(self, event, createdbefore=None):
-        try:
-            ra = event.querylatest(self.ra_path, createdbefore)
-            dec = event.querylatest(self.dec_path, createdbefore)
-            return [SkyCoord(float(ra), float(dec), unit=("deg", "deg"))]
-        except TypeError, ValueError:
-            return []
 
     def make_params(self, name: str, radec: SkyCoord, istest: bool) -> dict:
         return {

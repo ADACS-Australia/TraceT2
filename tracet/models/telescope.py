@@ -8,6 +8,7 @@ from django.template.loader import render_to_string
 from django.utils import timezone
 
 import tracet.models
+from tracet.fields import JXPathField
 from tracet.models.observation import Observation, ObservationLog, PENDING_TIMEOUT
 
 
@@ -264,3 +265,25 @@ class AbstractTelescope(models.Model):
 
     def summary(self) -> str:
         return render_to_string(self.SUMMARY_TEMPLATE, {"telescope": self})
+
+
+class RaDecPointingMixin(models.Model):
+    """Shared pointing configuration for telescopes that observe a single RA/Dec pair."""
+
+    class Meta:
+        abstract = True
+
+    ra_path = JXPathField(
+        help_text="The (x|j)path to the Right Ascension. This value is set by the most recent matching notice.",
+    )
+    dec_path = JXPathField(
+        help_text="The (x|j)path to the Declination. This value is set by the most recent matching notice.",
+    )
+
+    def get_pointings(self, event, createdbefore=None):
+        try:
+            ra = event.querylatest(self.ra_path, createdbefore)
+            dec = event.querylatest(self.dec_path, createdbefore)
+            return [SkyCoord(float(ra), float(dec), unit=("deg", "deg"))]
+        except TypeError, ValueError:
+            return []

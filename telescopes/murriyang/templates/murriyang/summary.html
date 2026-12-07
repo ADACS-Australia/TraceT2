@@ -2,6 +2,8 @@
     <tbody>
         <tr><th>Observatory</th><td>{{ telescope.OBSERVATORY }}</td></tr>
         <tr><th>Configuration</th><td>{{ telescope.CONFIGURATION }}</td></tr>
+        <tr><th>RA</th><td><code>{{ telescope.ra_path }}</code></td></tr>
+        <tr><th>Dec</th><td><code>{{ telescope.dec_path }}</code></td></tr>
         <tr><th>Observing program</th><td>{{ telescope.program }}</td></tr>
         <tr><th>API token</th><td>{% if telescope.api_token %}Configured{% else %}Not configured{% endif %}</td></tr>
         <tr><th>Duration</th><td>{{ telescope.duration }} s</td></tr>

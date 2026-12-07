@@ -6,16 +6,21 @@ from django.core.validators import MinValueValidator
 from django.db import models
 
 from tracet.fields import EncryptedTextField
-from tracet.models import AbstractTelescope, Observation
+from tracet.models import AbstractTelescope, Observation, RaDecPointingMixin
 
 
-class MurriyangBase(AbstractTelescope):
+class MurriyangBase(RaDecPointingMixin, AbstractTelescope):
     class Meta:
         abstract = True
 
     OBSERVATORY = "Murriyang"
     SUMMARY_TEMPLATE = "murriyang/summary.html"
 
+    program = models.CharField(
+        max_length=50,
+        verbose_name="Observing program",
+        help_text="ATNF observing program the time is charged to, e.g. P747.",
+    )
     api_token = EncryptedTextField(
         null=True,
         verbose_name="API token",
@@ -23,11 +28,6 @@ class MurriyangBase(AbstractTelescope):
             "Token ATNF issued to this TraceT client for the Murriyang relay. "
             "This token is stored per trigger."
         ),
-    )
-    program = models.CharField(
-        max_length=50,
-        verbose_name="Observing program",
-        help_text="ATNF observing program the time is charged to, e.g. P747.",
     )
     duration = models.FloatField(
         validators=[MinValueValidator(10)],
@@ -79,9 +79,6 @@ class MurriyangBase(AbstractTelescope):
     # Temporary submission guards. TrackSubmission will replace these when it
     # owns the request lifecycle; until then a configured trigger must fail
     # cleanly rather than raise from the shared routing machinery.
-    def get_pointings(self, event, createdbefore=None) -> list:
-        return []
-
     def submit_observation(self, observation) -> tuple:
         observation.data = {self.namespace: {"configuration": self.CONFIGURATION}}
         return (

@@ -23,7 +23,7 @@ from django.utils import timezone
 from django.utils.safestring import mark_safe
 
 from tracet.fields import EncryptedTextField, JXPathField
-from tracet.models import AbstractTelescope, Observation
+from tracet.models import AbstractTelescope, Observation, RaDecPointingMixin
 
 
 logger = logging.getLogger(__name__)
@@ -232,50 +232,20 @@ class MWABase(AbstractTelescope):
         return observation.status == Observation.Status.COMPLETE
 
 
-class MWACorrelator(MWABase):
+class MWACorrelator(RaDecPointingMixin, MWABase):
     CONFIGURATION = "Correlator"
     TRIGGER_URL = "http://mro.mwa128t.org/trigger/triggerobs"
-
-    ra_path = JXPathField(
-        help_text="The (x|j)path to the Right Ascension. This value is set by the most recent matching notice.",
-    )
-    dec_path = JXPathField(
-        help_text="The (x|j)path to the Declination. This value is set by the most recent matching notice.",
-    )
 
     def __str__(self):
         return "MWA Correlator Configuration"
 
-    def get_pointings(self, event, createdbefore=None):
-        try:
-            ra = event.querylatest(self.ra_path, createdbefore)
-            dec = event.querylatest(self.dec_path, createdbefore)
-            return [SkyCoord(float(ra), float(dec), unit=("deg", "deg"))]
-        except TypeError, ValueError:
-            return []
 
-
-class MWAVCS(MWABase):
+class MWAVCS(RaDecPointingMixin, MWABase):
     CONFIGURATION = "VCS"
     TRIGGER_URL = "http://mro.mwa128t.org/trigger/triggervcs"
 
-    ra_path = JXPathField(
-        help_text="The (x|j)path to the Right Ascension. This value is set by the most recent matching notice.",
-    )
-    dec_path = JXPathField(
-        help_text="The (x|j)path to the Declination. This value is set by the most recent matching notice.",
-    )
-
     def __str__(self):
         return "MWA VCS Configuration"
-
-    def get_pointings(self, event, createdbefore=None):
-        try:
-            ra = event.querylatest(self.ra_path, createdbefore)
-            dec = event.querylatest(self.dec_path, createdbefore)
-            return [SkyCoord(float(ra), float(dec), unit=("deg", "deg"))]
-        except TypeError, ValueError:
-            return []
 
 
 class MWAGW(MWABase):

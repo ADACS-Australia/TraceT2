@@ -4,4 +4,4 @@ from .observation import Observation, ObservationLog
 from .decision import Decision, Factor, Vote
 from .trigger import Event, Trigger
 from .conditions import BooleanCondition, EqualityCondition, NumericRangeCondition
-from .telescope import AbstractTelescope
+from .telescope import AbstractTelescope, RaDecPointingMixin
