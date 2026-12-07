@@ -4,7 +4,8 @@ RUN apt update
 
 RUN apt install -y --no-install-recommends \
   ca-certificates \
-  curl
+  curl \
+  git
 
 # Install UV Python package manager
 ADD https://astral.sh/uv/0.9.28/install.sh /uv-installer.sh

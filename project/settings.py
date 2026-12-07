@@ -26,7 +26,9 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY")
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True if os.getenv("DJANGO_DEBUG") and truthy(os.getenv("DJANGO_DEBUG")) else False
+DEBUG = (
+    True if os.getenv("DJANGO_DEBUG") and truthy(os.getenv("DJANGO_DEBUG")) else False
+)
 
 BASEURL = os.getenv("BASEURL", "http://localhost").strip("/")
 
@@ -52,6 +54,7 @@ INSTALLED_APPS = [
     "rules",
     "telescopes.atca",
     "telescopes.mwa",
+    "telescopes.murriyang",
 ]
 
 MIDDLEWARE = [
@@ -135,8 +138,8 @@ AUTH_PASSWORD_VALIDATORS = [
 ]
 
 AUTHENTICATION_BACKENDS = (
-    'rules.permissions.ObjectPermissionBackend',
-    'django.contrib.auth.backends.ModelBackend',
+    "rules.permissions.ObjectPermissionBackend",
+    "django.contrib.auth.backends.ModelBackend",
 )
 
 
@@ -161,7 +164,7 @@ STATIC_ROOT = BASE_DIR / "static"
 
 STORAGES = {
     "staticfiles": {
-        "BACKEND": 'django.contrib.staticfiles.storage.ManifestStaticFilesStorage'
+        "BACKEND": "django.contrib.staticfiles.storage.ManifestStaticFilesStorage"
     }
 }
 
@@ -222,6 +225,6 @@ LOGGING = {
             "handlers": ["console", "listen"],
             "level": "INFO",
             "propagate": False,
-        }
-    }
+        },
+    },
 }
