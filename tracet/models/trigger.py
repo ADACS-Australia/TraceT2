@@ -166,16 +166,21 @@ class Event(models.Model):
             + encoded
         )
 
-    def querylatest(self, query, createdbefore=None):
-        notices = self.notices.order_by("-created")
+    def querylatest(self, queries, createdbefore=None):
+        """
+        Return the results of ``queries`` from the most recent notice on which
+        every query is valid, in the same order as ``queries``. Return ``None``
+        if no notice satisfies every query.
+        """
+        notices = self.notices.order_by("-created", "-id")
         notices = (
             notices.filter(created__lte=createdbefore) if createdbefore else notices
         )
 
         for notice in notices:
-            result = notice.query(query)
-            if result is not None:
-                return result
+            results = [notice.query(query) for query in queries]
+            if all(result is not None for result in results):
+                return results
 
         return None
 

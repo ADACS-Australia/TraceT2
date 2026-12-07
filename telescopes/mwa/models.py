@@ -298,7 +298,8 @@ class MWAGW(MWABase):
         return len(coords) == 4
 
     def get_pointings(self, event, createdbefore=None):
-        skymap = event.querylatest(self.skymap_path, createdbefore)
+        results = event.querylatest([self.skymap_path], createdbefore)
+        skymap = results[0] if results else None
         if not skymap:
             logger.info("No skymap was found at the specified path.")
             return []

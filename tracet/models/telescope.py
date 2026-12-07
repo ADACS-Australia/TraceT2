@@ -282,8 +282,11 @@ class RaDecPointingMixin(models.Model):
 
     def get_pointings(self, event, createdbefore=None):
         try:
-            ra = event.querylatest(self.ra_path, createdbefore)
-            dec = event.querylatest(self.dec_path, createdbefore)
+            results = event.querylatest([self.ra_path, self.dec_path], createdbefore)
+            if results is None:
+                return []
+
+            ra, dec = results
             return [SkyCoord(float(ra), float(dec), unit=("deg", "deg"))]
         except TypeError, ValueError:
             return []
