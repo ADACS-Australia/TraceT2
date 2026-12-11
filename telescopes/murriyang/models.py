@@ -34,24 +34,49 @@ class MurriyangBase(RaDecPointingMixin, AbstractTelescope):
         verbose_name="Duration",
         help_text="Integration time. [second]",
     )
-    sky_frequency = models.FloatField(
+    cal_signal = models.BooleanField(
         null=True,
         blank=True,
-        verbose_name="Sky frequency",
-        help_text=(
-            "Sky frequency at the centre of the band. Leave blank to use the "
-            "observatory default. [MHz]"
-        ),
-    )
-    cal_signal = models.BooleanField(
-        default=False,
+        default=None,
         verbose_name="Calibration signal",
-        help_text="Switch the calibration signal on or off.",
+        help_text="Switch the calibration signal on or off. Leave blank to use the observatory default.",
+    )
+    fold_enabled = models.BooleanField(
+        default=False,
+        verbose_name="Fold mode",
+        help_text="Record in fold mode with observatory default settings.",
+    )
+    search_enabled = models.BooleanField(
+        default=False,
+        verbose_name="Search mode",
+        help_text="Record in search mode with observatory default settings.",
+    )
+    spectra_enabled = models.BooleanField(
+        default=False,
+        verbose_name="Spectra mode",
+        help_text="Record in spectra mode with observatory default settings.",
     )
 
     @property
-    def frequency_range(self) -> tuple[float, float]:
-        raise NotImplementedError
+    def enabled_processing_modes(self) -> list[str]:
+        modes = []
+        if self.fold_enabled:
+            modes.append("Fold")
+        if self.search_enabled:
+            modes.append("Search")
+        if self.spectra_enabled:
+            modes.append("Spectra")
+        return modes
+
+    def _enabled_block_kwargs(self) -> dict:
+        kwargs = {}
+        if self.fold_enabled:
+            kwargs["fold"] = {}
+        if self.search_enabled:
+            kwargs["search"] = {}
+        if self.spectra_enabled:
+            kwargs["spectra"] = {}
+        return kwargs
 
     def clean(self):
         super().clean()
@@ -61,13 +86,10 @@ class MurriyangBase(RaDecPointingMixin, AbstractTelescope):
 
     def validation_errors(self) -> dict:
         errors = {}
-        if self.sky_frequency is not None:
-            low, high = self.frequency_range
-            if not low <= self.sky_frequency <= high:
-                errors["sky_frequency"] = (
-                    f"Must be between {low:g} and {high:g} MHz for "
-                    f"the {self.CONFIGURATION} receiver."
-                )
+        if not self.enabled_processing_modes:
+            errors["__all__"] = (
+                "Select at least one processing mode (Fold, Search or Spectra)."
+            )
         return errors
 
     def secrets(self) -> tuple:
@@ -103,44 +125,41 @@ class MurriyangBase(RaDecPointingMixin, AbstractTelescope):
 
 class UWL(MurriyangBase):
     CONFIGURATION = "UWL"
-    FREQUENCY_RANGE = (704.0, 4032.0)
-
-    @property
-    def frequency_range(self) -> tuple[float, float]:
-        return self.FREQUENCY_RANGE
 
     def build_request(self, target: SiderealTarget) -> UwlTrack:
-        return UwlTrack(
-            program=self.program,
-            target=target,
-            duration=self.duration,
-            sky_frequency=self.sky_frequency,
-            cal_signal=self.cal_signal,
-        )
+        kwargs = {
+            "program": self.program,
+            "target": target,
+            "duration": self.duration,
+            **self._enabled_block_kwargs(),
+        }
+        if self.cal_signal is not None:
+            kwargs["cal_signal"] = self.cal_signal
+        return UwlTrack(**kwargs)
 
 
 class CryoPAF(MurriyangBase):
     CONFIGURATION = "CryoPAF"
 
-    FILTER_BAND_RANGES = {
+    STREAM_BAND_RANGES = {
         "a": (652.0, 1266.4),
         "b": (1076.0, 1690.4),
         "c": (1300.0, 1914.4),
     }
 
-    FilterBand = models.TextChoices(
-        "FilterBand",
+    StreamBand = models.TextChoices(
+        "StreamBand",
         {
             band.upper(): (band, f"{band} ({low:.1f}-{high:.1f} MHz)")
-            for band, (low, high) in FILTER_BAND_RANGES.items()
+            for band, (low, high) in STREAM_BAND_RANGES.items()
         },
     )
 
     class Stream(models.TextChoices):
         A = "a", "a (search + spectra)"
-        B = "b", "b (fold + search + VLBI)"
+        B = "b", "b (fold + search)"
         C = "c", "c (fold + search + spectra)"
-        D = "d", "d (VLBI + spectra)"
+        D = "d", "d (spectra)"
 
     class PolAxisMode(models.TextChoices):
         PA_AUTO = "pa_auto", "Continuous (pa_auto)"
@@ -153,30 +172,44 @@ class CryoPAF(MurriyangBase):
     class Footprint(models.TextChoices):
         HEXTILE72 = "hextile72", "hextile72 (72 beams, 0.162 deg pitch)"
 
-    FOOTPRINT_PITCH = {"hextile72": 0.162}
     POL_AXIS_ANGLE_LIMITS = {
         PolAxisMode.PA_FIXED: (-180.0, 180.0),
         PolAxisMode.PA_STEPPED: (-180.0, 180.0),
         PolAxisMode.POL_FIXED: (-65.0, 65.0),
     }
+    STREAM_MODES = {
+        Stream.A: {"search", "spectra"},
+        Stream.B: {"fold", "search"},
+        Stream.C: {"fold", "search", "spectra"},
+        Stream.D: {"spectra"},
+    }
 
-    filter_band = models.CharField(
+    stream_band = models.CharField(
         max_length=1,
-        choices=FilterBand,
-        verbose_name="Filter band",
-        help_text="Frequency filter band.",
+        choices=StreamBand,
+        null=True,
+        blank=True,
+        default=None,
+        verbose_name="Stream band",
+        help_text="Frequency stream band. Leave blank to use the observatory default.",
     )
     stream = models.CharField(
         max_length=1,
         choices=Stream,
+        null=True,
+        blank=True,
+        default=None,
         verbose_name="Stream",
-        help_text="Data stream.",
+        help_text="Data stream. Leave blank to use the observatory default.",
     )
     pol_axis_mode = models.CharField(
         max_length=20,
         choices=PolAxisMode,
+        null=True,
+        blank=True,
+        default=None,
         verbose_name="Feed rotation mode",
-        help_text="Feed rotation mode.",
+        help_text="Feed rotation mode. Leave blank to use the observatory default.",
     )
     pol_axis_angle = models.FloatField(
         null=True,
@@ -190,13 +223,12 @@ class CryoPAF(MurriyangBase):
     footprint = models.CharField(
         max_length=20,
         choices=Footprint,
+        null=True,
+        blank=True,
+        default=None,
         verbose_name="Footprint",
-        help_text="Beam footprint.",
+        help_text="Beam footprint. Leave blank to use the observatory default.",
     )
-
-    @property
-    def frequency_range(self) -> tuple[float, float]:
-        return self.FILTER_BAND_RANGES.get(self.filter_band, (652.0, 1914.4))
 
     @property
     def pol_axis_uses_angle(self) -> bool:
@@ -204,6 +236,25 @@ class CryoPAF(MurriyangBase):
 
     def validation_errors(self) -> dict:
         errors = super().validation_errors()
+
+        if self.stream:
+            enabled = {
+                mode
+                for mode, enabled in (
+                    ("fold", self.fold_enabled),
+                    ("search", self.search_enabled),
+                    ("spectra", self.spectra_enabled),
+                )
+                if enabled
+            }
+            carried = self.STREAM_MODES.get(self.stream, set())
+            if not enabled <= carried:
+                errors["stream"] = (
+                    f"Stream {self.stream} does not carry "
+                    f"{', '.join(sorted(enabled - carried))} mode(s); "
+                    f"it carries {', '.join(sorted(carried))}."
+                )
+
         mode, angle = self.pol_axis_mode, self.pol_axis_angle
         limits = self.POL_AXIS_ANGLE_LIMITS.get(mode)
 
@@ -223,28 +274,23 @@ class CryoPAF(MurriyangBase):
         return errors
 
     def build_request(self, target: SiderealTarget) -> CryopafTrack:
-        return CryopafTrack(
-            program=self.program,
-            target=target,
-            duration=self.duration,
-            sky_frequency=self.sky_frequency,
-            cal_signal=self.cal_signal,
-            filter_band=self.filter_band or None,
-            stream=self.stream or None,
-            pol_axis=(
-                (
-                    self.pol_axis_mode,
-                    self.pol_axis_angle if self.pol_axis_uses_angle else 0.0,
-                )
-                if self.pol_axis_mode
-                else None
-            ),
-            footprint=(
-                {
-                    "name": self.footprint,
-                    "pitch": self.FOOTPRINT_PITCH[self.footprint],
-                }
-                if self.footprint
-                else None
-            ),
-        )
+        kwargs = {
+            "program": self.program,
+            "target": target,
+            "duration": self.duration,
+            **self._enabled_block_kwargs(),
+        }
+        if self.cal_signal is not None:
+            kwargs["cal_signal"] = self.cal_signal
+        if self.stream_band:
+            kwargs["stream_band"] = self.stream_band
+        if self.stream:
+            kwargs["stream"] = self.stream
+        if self.pol_axis_mode:
+            kwargs["pol_axis"] = (
+                self.pol_axis_mode,
+                self.pol_axis_angle if self.pol_axis_uses_angle else 0.0,
+            )
+        if self.footprint:
+            kwargs["footprint"] = {"name": self.footprint}
+        return CryopafTrack(**kwargs)

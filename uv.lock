@@ -4,13 +4,14 @@ requires-python = ">=3.14"
 
 [[package]]
 name = "aeonlib"
-version = "0.2.0"
-source = { git = "https://github.com/mmarquar/AEONlib?rev=add-atnf-facility#aa82572907d9ac9dbe3c5fcc7688478321876609" }
+version = "0.3.2"
+source = { git = "https://github.com/mmarquar/AEONlib?rev=add-atnf-facility#0f92c59ec4f688bb3a15f5d4dffa385f20e7b1d3" }
 dependencies = [
     { name = "astropy" },
     { name = "httpx" },
     { name = "pydantic" },
     { name = "pydantic-settings" },
+    { name = "typing-extensions" },
 ]
 
 [[package]]

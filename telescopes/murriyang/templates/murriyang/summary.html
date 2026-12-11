@@ -7,13 +7,13 @@
         <tr><th>Observing program</th><td>{{ telescope.program }}</td></tr>
         <tr><th>API token</th><td>{% if telescope.api_token %}Configured{% else %}Not configured{% endif %}</td></tr>
         <tr><th>Duration</th><td>{{ telescope.duration }} s</td></tr>
-        <tr><th>Sky frequency</th><td>{% if telescope.sky_frequency is not None %}{{ telescope.sky_frequency }} MHz{% else %}Observatory default{% endif %}</td></tr>
-        <tr><th>Calibration signal</th><td>{{ telescope.cal_signal|yesno:"On,Off" }}</td></tr>
+        <tr><th>Calibration signal</th><td>{{ telescope.cal_signal|yesno:"On,Off,Observatory default" }}</td></tr>
+        <tr><th>Processing modes</th><td>{{ telescope.enabled_processing_modes|join:", "|default:"None selected" }}</td></tr>
         {% if telescope.CONFIGURATION == "CryoPAF" %}
-        <tr><th>Filter band</th><td>{{ telescope.get_filter_band_display }}</td></tr>
-        <tr><th>Stream</th><td>{{ telescope.get_stream_display }}</td></tr>
-        <tr><th>Feed rotation</th><td>{{ telescope.get_pol_axis_mode_display }}{% if telescope.pol_axis_uses_angle and telescope.pol_axis_angle is not None %} ({{ telescope.pol_axis_angle }}&deg;){% endif %}</td></tr>
-        <tr><th>Footprint</th><td>{{ telescope.get_footprint_display }}</td></tr>
+        <tr><th>Stream band</th><td>{{ telescope.get_stream_band_display|default:"Observatory default" }}</td></tr>
+        <tr><th>Stream</th><td>{{ telescope.get_stream_display|default:"Observatory default" }}</td></tr>
+        <tr><th>Feed rotation</th><td>{{ telescope.get_pol_axis_mode_display|default:"Observatory default" }}{% if telescope.pol_axis_uses_angle and telescope.pol_axis_angle is not None %} ({{ telescope.pol_axis_angle }}&deg;){% endif %}</td></tr>
+        <tr><th>Footprint</th><td>{{ telescope.get_footprint_display|default:"Observatory default" }}</td></tr>
         {% endif %}
     </tbody>
 </table>
