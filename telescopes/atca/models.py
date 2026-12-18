@@ -105,7 +105,6 @@ class ATCA(RaDecPointingMixin, AbstractTelescope):
                     "frequency_configuration": {
                         "centreFreq": self.frequency_configuration.freq,
                         "offset_setting": self.frequency_configuration.offsets,
-                        "band_setting": "midlow",  # TODO: Temp fix just to get the API working
                     },
                     "integration_time_min": self.maximum_integration,
                     "minimum_integration_time_min": self.minimum_integration,
